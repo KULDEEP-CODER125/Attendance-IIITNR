@@ -1,0 +1,23 @@
+# Private student biometric data
+data/
+
+# Local database
+*.db
+*.sqlite
+*.sqlite3
+
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Python temporary files
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Mac files
+.DS_Store
+.streamlit/

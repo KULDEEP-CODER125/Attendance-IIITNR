@@ -1,0 +1,10 @@
+streamlit
+supabase
+pandas
+numpy
+pillow
+qrcode
+opencv-python-headless
+streamlit-autorefresh
+cryptography
+scikit-learn

@@ -1,0 +1,505 @@
+"""
+AttendEase - Premium Botanical UI Design System
+Provides reusable themes, components, cards, and custom CSS styling.
+"""
+
+import streamlit as st
+
+
+def html(content: str):
+    """Renders HTML safely by stripping line indentation so Markdown never treats it as code blocks."""
+    cleaned = " ".join(line.strip() for line in content.strip().split("\n"))
+    st.markdown(cleaned, unsafe_allow_html=True)
+
+
+def apply_theme():
+    """Applies the AttendEase signature botanical design theme."""
+    st.markdown("""
+    <style>
+    @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@0,600;0,700;1,600&display=swap');
+
+    :root {
+        --cream: #F7F6F0;
+        --cream-light: #FCFCF9;
+        --cream-card: #FFFFFF;
+        --forest-dark: #1E382B;
+        --forest-mid: #2C4D3B;
+        --forest-light: #3E6B52;
+        --sage: #D8E4D5;
+        --sage-soft: #EBF2E9;
+        --mint-accent: #7EA172;
+        --text-primary: #1C2621;
+        --text-muted: #69786E;
+        --text-subtle: #9AA79E;
+        --border-soft: #E2EAE0;
+        --border-mid: #CBD8C8;
+        --success: #2E7D32;
+        --warning: #D97706;
+        --danger: #DC2626;
+        --info: #2563EB;
+    }
+
+    /* Global reset */
+    html, body, [class*="css"], .stApp {
+        font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif !important;
+        background-color: var(--cream) !important;
+        color: var(--text-primary);
+    }
+
+    #MainMenu, footer, header[data-testid="stHeader"] {
+        background: transparent !important;
+    }
+
+    .block-container {
+        max-width: 1220px !important;
+        padding-top: 1.8rem !important;
+        padding-bottom: 3.5rem !important;
+    }
+
+    /* Typography */
+    h1, h2, h3, .brand-font {
+        font-family: 'Playfair Display', Georgia, serif !important;
+        color: var(--forest-dark) !important;
+        letter-spacing: -0.02em;
+    }
+
+    /* Modern elevated cards */
+    .ae-card {
+        background: var(--cream-card);
+        border: 1px solid var(--border-soft);
+        border-radius: 20px;
+        padding: 24px;
+        box-shadow: 0 10px 30px -5px rgba(30, 56, 43, 0.05);
+        transition: transform 0.25s ease, box-shadow 0.25s ease;
+        margin-bottom: 20px;
+    }
+
+    .ae-card:hover {
+        box-shadow: 0 16px 36px -6px rgba(30, 56, 43, 0.09);
+    }
+
+    /* Hero Banner */
+    .ae-hero {
+        background: linear-gradient(135deg, #1E382B 0%, #2E533F 65%, #3E6B52 100%);
+        border-radius: 26px;
+        padding: 38px 42px;
+        color: white;
+        position: relative;
+        overflow: hidden;
+        margin-bottom: 28px;
+        box-shadow: 0 18px 45px -10px rgba(30, 56, 43, 0.25);
+    }
+
+    .ae-hero::after {
+        content: "";
+        position: absolute;
+        top: -40px;
+        right: -40px;
+        width: 200px;
+        height: 200px;
+        border-radius: 50%;
+        background: radial-gradient(circle, rgba(255,255,255,0.12) 0%, rgba(255,255,255,0) 70%);
+        pointer-events: none;
+    }
+
+    .ae-hero h1 {
+        color: #FFFFFF !important;
+        font-size: 34px !important;
+        font-weight: 700;
+        margin: 6px 0 10px 0 !important;
+    }
+
+    .ae-hero p {
+        color: #DDE8DA;
+        font-size: 15px;
+        line-height: 1.6;
+        margin: 0;
+        max-width: 650px;
+    }
+
+    .ae-tag {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 12px;
+        background: rgba(255, 255, 255, 0.15);
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        border-radius: 100px;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 1.5px;
+        text-transform: uppercase;
+        color: #E2EDE0;
+        margin-bottom: 8px;
+    }
+
+    /* Metric Card */
+    .ae-metric {
+        background: #FFFFFF;
+        border: 1px solid var(--border-soft);
+        border-radius: 18px;
+        padding: 20px 22px;
+        box-shadow: 0 4px 20px -3px rgba(30, 56, 43, 0.05);
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        height: 100%;
+        transition: transform 0.2s ease, border-color 0.2s ease;
+    }
+
+    .ae-metric:hover {
+        transform: translateY(-3px);
+        border-color: var(--mint-accent);
+    }
+
+    .ae-metric-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 12px;
+    }
+
+    .ae-metric-icon {
+        width: 42px;
+        height: 42px;
+        border-radius: 12px;
+        background: var(--sage-soft);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 20px;
+    }
+
+    .ae-metric-pill {
+        font-size: 11px;
+        font-weight: 700;
+        padding: 3px 10px;
+        border-radius: 100px;
+    }
+
+    .ae-metric-value {
+        font-size: 32px;
+        font-weight: 800;
+        color: var(--forest-dark);
+        line-height: 1.1;
+        letter-spacing: -0.03em;
+        margin-bottom: 4px;
+    }
+
+    .ae-metric-label {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text-muted);
+    }
+
+    .ae-metric-sub {
+        font-size: 12px;
+        color: var(--text-subtle);
+        margin-top: 6px;
+    }
+
+    /* Pills & Status */
+    .pill-green {
+        background: #E8F5E9;
+        color: #2E7D32;
+        border: 1px solid #C8E6C9;
+    }
+
+    .pill-amber {
+        background: #FEF3C7;
+        color: #B45309;
+        border: 1px solid #FDE68A;
+    }
+
+    .pill-red {
+        background: #FEE2E2;
+        color: #B91C1C;
+        border: 1px solid #FECACA;
+    }
+
+    .pill-blue {
+        background: #EFF6FF;
+        color: #1D4ED8;
+        border: 1px solid #BFDBFE;
+    }
+
+    /* Form and Inputs */
+    [data-testid="stForm"] {
+        background: #FFFFFF !important;
+        border: 1px solid var(--border-soft) !important;
+        border-radius: 22px !important;
+        padding: 30px !important;
+        box-shadow: 0 12px 35px -5px rgba(30, 56, 43, 0.06) !important;
+    }
+
+    .stTextInput input, .stSelectbox [data-baseweb="select"] {
+        background: #FAFAF7 !important;
+        border: 1px solid #DFE6DC !important;
+        border-radius: 12px !important;
+        min-height: 46px !important;
+        color: var(--text-primary) !important;
+        font-size: 14px !important;
+        transition: all 0.2s ease !important;
+    }
+
+    .stTextInput input:focus {
+        border-color: var(--forest-mid) !important;
+        box-shadow: 0 0 0 3px rgba(44, 77, 59, 0.12) !important;
+        background: #FFFFFF !important;
+    }
+
+    /* Primary Buttons */
+    .stButton > button, .stFormSubmitButton > button {
+        background: linear-gradient(135deg, #1E382B 0%, #2C4D3B 100%) !important;
+        color: #FFFFFF !important;
+        border: none !important;
+        border-radius: 12px !important;
+        min-height: 48px !important;
+        font-weight: 700 !important;
+        font-size: 14.5px !important;
+        letter-spacing: 0.01em !important;
+        box-shadow: 0 6px 18px -3px rgba(30, 56, 43, 0.22) !important;
+        transition: all 0.22s ease !important;
+    }
+
+    .stButton > button:hover, .stFormSubmitButton > button:hover {
+        background: linear-gradient(135deg, #264737 0%, #355E48 100%) !important;
+        transform: translateY(-2px) !important;
+        box-shadow: 0 10px 22px -3px rgba(30, 56, 43, 0.32) !important;
+    }
+
+    /* Streamlit Tabs */
+    .stTabs [data-baseweb="tab-list"] {
+        gap: 8px !important;
+        background-color: var(--sage-soft) !important;
+        padding: 6px !important;
+        border-radius: 14px !important;
+        border: 1px solid var(--border-soft) !important;
+    }
+
+    .stTabs [data-baseweb="tab"] {
+        border-radius: 10px !important;
+        padding: 9px 18px !important;
+        font-weight: 700 !important;
+        font-size: 13.5px !important;
+        color: var(--text-muted) !important;
+        border: none !important;
+        background: transparent !important;
+        transition: all 0.2s ease !important;
+    }
+
+    .stTabs [aria-selected="true"] {
+        background-color: #FFFFFF !important;
+        color: var(--forest-dark) !important;
+        box-shadow: 0 4px 12px rgba(30, 56, 43, 0.08) !important;
+    }
+
+    /* Sidebar Styling */
+    [data-testid="stSidebar"] {
+        background-color: #F1F4EE !important;
+        border-right: 1px solid var(--border-soft) !important;
+    }
+
+    /* Biometric Viewfinder Frame */
+    .biometric-frame {
+        border: 2px dashed #3E6B52;
+        border-radius: 20px;
+        padding: 16px;
+        background: rgba(235, 242, 233, 0.6);
+        text-align: center;
+        margin-top: 10px;
+        margin-bottom: 15px;
+        position: relative;
+    }
+
+    .biometric-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 12px;
+        border-radius: 100px;
+        font-size: 12px;
+        font-weight: 700;
+        background: #1E382B;
+        color: #EBF2E9;
+        margin-bottom: 12px;
+    }
+
+    /* Animations */
+    @keyframes pulseSoft {
+        0%, 100% { transform: scale(1); opacity: 1; }
+        50% { transform: scale(1.05); opacity: 0.85; }
+    }
+
+    .pulsing-dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        display: inline-block;
+        background-color: #10B981;
+        box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.25);
+        animation: pulseSoft 2s infinite ease-in-out;
+    }
+
+    /* Table & Dataframe Container */
+    [data-testid="stDataFrame"] {
+        border-radius: 16px !important;
+        overflow: hidden !important;
+        border: 1px solid var(--border-soft) !important;
+    }
+    </style>
+    """, unsafe_allow_html=True)
+
+
+def hero(title: str, subtitle: str, tag: str = "SMART ATTENDANCE", icon: str = "🌿"):
+    """Renders the top elevated hero banner."""
+    html(f"""
+    <div class="ae-hero">
+        <div class="ae-tag">{icon} {tag}</div>
+        <h1>{title}</h1>
+        <p>{subtitle}</p>
+    </div>
+    """)
+
+
+def metric_card(icon: str, label: str, value: str, subtext: str = "", pill: str = "", pill_type: str = "green"):
+    """Renders an elevated metric card."""
+    pill_html = ""
+    if pill:
+        pill_html = f'<div class="ae-metric-pill pill-{pill_type}">{pill}</div>'
+
+    sub_html = f'<div class="ae-metric-sub">{subtext}</div>' if subtext else ""
+
+    html(f"""
+    <div class="ae-metric">
+        <div class="ae-metric-top">
+            <div class="ae-metric-icon">{icon}</div>
+            {pill_html}
+        </div>
+        <div>
+            <div class="ae-metric-value">{value}</div>
+            <div class="ae-metric-label">{label}</div>
+            {sub_html}
+        </div>
+    </div>
+    """)
+
+
+def attendance_threshold_guard(attended: int, total: int, required_pct: int = 75):
+    """
+    Renders an intelligent attendance safety guardrail.
+    Calculates whether the student is safe, on track, or at risk of debarment (<75%).
+    """
+    if total == 0:
+        current_pct = 100.0
+    else:
+        current_pct = round((attended / total) * 100, 1)
+
+    is_safe = current_pct >= required_pct
+
+    if is_safe:
+        # Calculate how many future classes student can skip while staying >= 75%
+        # (attended) / (total + x) >= 0.75  =>  total + x <= attended / 0.75  =>  x <= (attended / 0.75) - total
+        allowed_miss = max(0, int((attended / (required_pct / 100.0)) - total))
+        card_class = "pill-green"
+        icon = "🛡️"
+        status_text = "Good Standing"
+        message = f"You are safely above the <b>{required_pct}%</b> mandatory threshold! You can afford to miss <b>{allowed_miss}</b> more class(es) without falling below."
+    else:
+        # Calculate how many consecutive classes student MUST attend to cross 75%
+        # (attended + y) / (total + y) >= 0.75 => attended + y >= 0.75*total + 0.75*y => 0.25*y >= 0.75*total - attended
+        req_fraction = required_pct / 100.0
+        needed = max(1, int(((req_fraction * total) - attended) / (1.0 - req_fraction) + 0.999))
+        card_class = "pill-red" if current_pct < 65 else "pill-amber"
+        icon = "⚠️"
+        status_text = "Attendance Warning"
+        message = f"Your attendance is below <b>{required_pct}%</b>. You must attend the next <b>{needed} consecutive classes</b> to regain exam eligibility."
+
+    html(f"""
+    <div class="ae-card" style="border-left: 6px solid {'#2E7D32' if is_safe else '#D97706'};">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+            <div style="display:flex; align-items:center; gap:8px;">
+                <span style="font-size:22px;">{icon}</span>
+                <span style="font-weight:700; font-size:16px; color:#1E382B;">75% Attendance Guardrail</span>
+            </div>
+            <span class="ae-metric-pill {card_class}">{status_text}</span>
+        </div>
+        <p style="font-size:14px; color:#3D4E47; margin:0 0 12px 0; line-height:1.5;">
+            {message}
+        </p>
+        <div style="display:flex; align-items:center; gap:12px;">
+            <div style="flex-grow:1; background:#E5EDE1; height:8px; border-radius:99px; overflow:hidden;">
+                <div style="background:{'#2E7D32' if is_safe else '#D97706'}; width:{min(100, current_pct)}%; height:100%; border-radius:99px;"></div>
+            </div>
+            <span style="font-size:13px; font-weight:700; color:#1E382B;">{current_pct}% / {required_pct}%</span>
+        </div>
+    </div>
+    """)
+
+
+def status_badge(status: str) -> str:
+    """Returns HTML for a status badge."""
+    s = str(status).strip().lower()
+    if s in ["present", "verified", "active"]:
+        return '<span class="ae-metric-pill pill-green">● Present</span>'
+    elif s in ["late"]:
+        return '<span class="ae-metric-pill pill-amber">▲ Late</span>'
+    elif s in ["absent"]:
+        return '<span class="ae-metric-pill pill-red">✕ Absent</span>'
+    elif s in ["excused"]:
+        return '<span class="ae-metric-pill pill-blue">◆ Excused</span>'
+    else:
+        return f'<span class="ae-metric-pill pill-green">{status.title()}</span>'
+
+
+def sidebar(role: str, name: str, user_email: str = ""):
+    """Renders the AttendEase sidebar with navigation, profile info, and logout."""
+    with st.sidebar:
+        html("""
+        <div style="display:flex; align-items:center; gap:10px; margin-bottom:15px;">
+            <span style="font-size:28px;">🌿</span>
+            <div>
+                <div style="font-weight:800; font-size:20px; color:#1E382B; letter-spacing:-0.5px;">AttendEase</div>
+                <div style="font-size:11px; color:#69786E; letter-spacing:1px; font-weight:700;">SMART ATTENDANCE</div>
+            </div>
+        </div>
+        """)
+
+        html(f"""
+        <div style="background:#FFFFFF; border:1px solid #DFE6DC; border-radius:14px; padding:14px; margin-bottom:18px;">
+            <div style="display:flex; align-items:center; gap:10px;">
+                <div style="width:38px; height:38px; border-radius:50%; background:#EBF2E9; display:flex; align-items:center; justify-content:center; font-size:18px;">
+                    {'🎓' if role == 'student' else ('🏛️' if role == 'admin' else '👨‍🏫')}
+                </div>
+                <div style="overflow:hidden;">
+                    <div style="font-weight:700; font-size:13.5px; color:#1E382B; text-overflow:ellipsis; white-space:nowrap;">{name}</div>
+                    <div style="font-size:11px; color:#69786E;">{role.title()} Account</div>
+                </div>
+            </div>
+            <div style="margin-top:10px; padding-top:8px; border-top:1px solid #F0F4EE; display:flex; align-items:center; gap:6px;">
+                <span class="pulsing-dot"></span>
+                <span style="font-size:11px; font-weight:600; color:#2E7D32;">Online & Connected</span>
+            </div>
+        </div>
+        """)
+
+        st.divider()
+
+        # Direct navigation button
+        if st.button("🚪 Sign out", use_container_width=True):
+            try:
+                if "supabase" in st.session_state and st.session_state["supabase"] is not None:
+                    st.session_state["supabase"].auth.sign_out()
+            except Exception:
+                pass
+
+            for key in ["logged_in", "role", "user_id", "name", "email", "active_session"]:
+                st.session_state.pop(key, None)
+
+            st.switch_page("app.py")
+
+        html("""
+        <div style="text-align:center; margin-top:25px; font-size:11px; color:#9AA79E;">
+            AttendEase v2.4 • Smart Biometrics
+        </div>
+        """)
