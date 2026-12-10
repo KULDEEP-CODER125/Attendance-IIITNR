@@ -1,58 +1,61 @@
-# AttendEase — Setup, Architecture & Migration Guide
+# AttendEase — Setup, Architecture & Supabase Migration Guide
 
-## 1. Architecture Overview
+## 1. System Modules
 
-AttendEase implements a real-time anti-proxy classroom attendance pipeline:
-1. **Student Registration (`pages/register.py` / `app.py`)** — Validates all 10 academic/account fields, enforces unique Roll Number and Email, hashes passwords with **PBKDF2-HMAC-SHA256** (260,000 iterations + 16-byte salt), supports Supabase Auth when configured, and redirects directly to Face Enrollment.
-2. **Multi-Frame Face Enrollment (`pages/face_enrollment.py`)** — Displays explicit biometric consent, captures 3 validated frames inside an oval positioning guide using **OpenCV YuNet (`face_detection_yunet_2023mar.onnx`)**, extracts 128-D embeddings using **OpenCV SFace (`face_recognition_sface_2021dec.onnx`)**, averages & L2-normalizes the template, encrypts it with **Fernet (AES-128-CBC + HMAC-SHA256)** via `services/crypto_service.py`, and stores only the encrypted template (zero unnecessary raw photos).
-3. **Faculty Dynamic 10s QR Sessions (`pages/faculty.py`, `services/qr_service.py`)** — Faculty selects course & class/section and starts a unique session. A cryptographically signed HMAC-SHA256 QR (`AE:<session_id>:<time_slot>:<sig>`) rotates automatically every **10 seconds**.
-4. **Student 4-Step Attendance Check-In (`pages/student.py`)**:
-   - **Step 1 (`services/network_service.py`):** Server-side verification of client IP address & gateway against administrator-configured `network_config` CIDR subnets (e.g., `10.0.0.0/8`, `192.168.0.0/16`).
-   - **Step 2 (`services/qr_service.py`):** Scans/validates dynamic 10s QR code server-side for HMAC authenticity, active session, session expiry, 10s window expiry, section eligibility, and anti-replay.
-   - **Step 3 (`services/face_service.py`):** Captures 2 live frames for multi-frame micro-motion + FFT moiré + glare + texture anti-spoofing liveness checks, extracts SFace 128-D embedding, and verifies cosine similarity (`>= 0.45` default configurable) on the backend against the student's decrypted template.
-   - **Step 4:** Persists `PRESENT` attendance atomically with `UNIQUE(student_id, session_id)` anti-duplicate constraint, or offers a safe in-class manual verification request queue after max retries or camera denial.
+1. **Student Registration & Official Subject Selection (`pages/register.py`, `app.py`):**
+   - Collects student academic details (`Academic Year`, `Branch`, `Semester`, `Section`) and credentials (hashed with PBKDF2-HMAC-SHA256).
+   - Dynamically fetches matching active subjects from the Official Subject Catalogue and enrolls selected subjects in `student_subjects`.
+   - Redirects immediately to multi-frame **Face Enrollment** (`pages/face_enrollment.py`).
+2. **Encrypted Biometric Face Pipeline (`services/face_service.py`, `services/crypto_service.py`):**
+   - Uses OpenCV **YuNet** (`face_detection_yunet_2023mar.onnx`) for face + 5-landmark detection and **SFace** (`face_recognition_sface_2021dec.onnx`) for 128-D normalized embeddings.
+   - Multi-frame enrollment templates are encrypted with **Fernet (AES-128-CBC + HMAC-SHA256)** in `face_profiles` without saving raw photographs.
+3. **Faculty Registration & Multi-Subject Assignments (`pages/faculty_register.py`):**
+   - Faculty enter institutional details (`Employee ID`, unique email) and dynamically add multiple teaching assignments across `1st–4th Year`, `CSE/ECE/DSAI`, dependent semesters, and optional sections (`NULL` = All Sections).
+   - Accounts and assignments start as `PENDING` until reviewed by the Administrator.
+4. **Admin Official Subject Catalogue, Subject Requests & Faculty Approval (`pages/admin.py`):**
+   - **Official Subject Catalogue:** Add, edit, activate/deactivate, search/filter, and safely delete subjects associated with exact `(academic_year, branch, semester)` classes.
+   - **Subject Requests:** Review missing subject suggestions from students via three server-side transactional actions: **Approve as New Official Subject**, **Match Existing Official Subject**, or **Reject with Reason**.
+   - **Faculty Approval & Reports:** Approve/reject faculty accounts & assignments, configure Academic Wi-Fi CIDR subnets, and export college-wide filtered reports.
+5. **Student Dashboard & Real-Time Attendance (`pages/student.py`, `pages/faculty.py`):**
+   - Students can edit official subjects, submit missing subject suggestions (`"Can't find your subject? Suggest a Subject"`), track request statuses in **My Subject Requests**, and view real **Subject Breakdown** stats (`"No attendance records yet"` when 0 sessions held).
+   - Live attendance verifies: (1) Server-side Academic Wi-Fi IP/CIDR, (2) 10-second dynamic HMAC QR + active session + academic class + nullable section + official `student_subjects` enrollment, and (3) Live SFace cosine similarity + anti-spoofing liveness.
 
 ---
 
-## 2. Dependencies & Models
+## 2. Executing SQL Migrations in Supabase
 
-Install Python packages:
-```bash
-pip install -r requirements.txt
+Execute the following migration scripts **in order** inside your **Supabase Dashboard → SQL Editor**:
+
+1. [`supabase/migrations/001_init_schema.sql`](supabase/migrations/001_init_schema.sql) — Core `students`, `faculty`, `subjects`, `face_profiles`, `attendance_sessions`, `attendance_records`, `qr_token_usage`, `network_config`, and base RLS policies.
+2. [`supabase/migrations/002_faculty_assignments_admin.sql`](supabase/migrations/002_faculty_assignments_admin.sql) — `user_roles`, `is_admin()`, `academic_classes`, `configured_sections`, `faculty_subjects` (nullable `section`), `student_enrollments`, and admin/faculty RLS policies.
+3. [`supabase/migrations/003_subject_catalogue_and_requests.sql`](supabase/migrations/003_subject_catalogue_and_requests.sql) — Extends `subjects` (`subject_type`, `location`, `is_active`, `branch`, `academic_year`, `semester`), creates `student_subjects` and `subject_requests`, adds strict RLS policies, and creates the transactional `admin_approve_subject_request_new` RPC.
+
+Configure `.streamlit/secrets.toml` (never commit real secrets):
+```toml
+SUPABASE_URL = "https://<your-project-ref>.supabase.co"
+SUPABASE_KEY = "<your-supabase-publishable-or-anon-key>"
+BIOMETRIC_KEY = "<optional-32-byte-fernet-key>"
+QR_SECRET_KEY = "<optional-hmac-secret>"
 ```
 
-ONNX models are stored in `models/`:
-- `models/face_detection_yunet_2023mar.onnx`
-- `models/face_recognition_sface_2021dec.onnx`
-
 ---
 
-## 3. Supabase Database Migration & Secrets
+## 3. Local Run & Automated Test Verification
 
-1. Run the SQL migration file in your Supabase SQL Editor:
-   - [`supabase/migrations/001_init_schema.sql`](supabase/migrations/001_init_schema.sql)
-   This creates `students`, `faculty`, `subjects`, `face_profiles`, `attendance_sessions`, `attendance_records`, `qr_token_usage`, `network_config`, indexes, unique constraints, and strict **Row Level Security (RLS)** policies.
-
-2. Configure `.streamlit/secrets.toml` (never commit real keys):
-   ```toml
-   SUPABASE_URL = "https://<your-project-ref>.supabase.co"
-   SUPABASE_KEY = "<your-supabase-anon-or-publishable-key>"
-   BIOMETRIC_KEY = "<optional-32-byte-fernet-key>"
-   QR_SECRET_KEY = "<optional-hmac-secret>"
-   ```
-   If `BIOMETRIC_KEY` is omitted, `services/crypto_service.py` automatically creates and restricts `.streamlit/biometric.key` (`0600`).
-   If Supabase is offline or unconfigured, AttendEase seamlessly runs against the persistent local SQLite database (`attendance.db`) with matching schema and cryptographic guarantees.
-
----
-
-## 4. Running the Application & Automated Tests
-
-Start the app:
+Install dependencies and start the app:
 ```bash
+pip install -r requirements.txt
 streamlit run app.py --server.port 8501
 ```
 
-Run the 13-scenario end-to-end verification suite:
+Run all 3 automated end-to-end verification suites:
 ```bash
 python3 tests/test_system.py
+python3 tests/test_faculty_assignments.py
+python3 tests/test_subject_catalogue.py
 ```
+
+### Seeded Demo Logins (Local Mode)
+- **University Admin:** `admin@university.edu` / `admin123`
+- **Approved Faculty:** `m.vance@university.edu` / `faculty123`
+- **Student (Alex Rivera):** `alex.rivera@university.edu` / `alex123`

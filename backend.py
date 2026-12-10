@@ -24,6 +24,7 @@ import numpy as np
 import streamlit as st
 
 import services.crypto_service as crypto_service
+import services.curriculum_data as curriculum_data
 import services.face_service as face_service
 import services.network_service as network_service
 import services.qr_service as qr_service
@@ -32,7 +33,8 @@ DB_PATH = os.path.join(os.path.dirname(__file__), "attendance.db")
 
 ACADEMIC_YEARS = ["1st Year", "2nd Year", "3rd Year", "4th Year"]
 BRANCHES = ["CSE", "ECE", "DSAI"]
-SUBJECT_TYPES = ["Theory", "Lab", "Elective", "Practical"]
+SUBJECT_TYPES = ["Theory", "Lab", "Elective", "Practical", "Minor", "Open Elective", "Project", "Optional"]
+SUBJECT_CATEGORIES = ["Compulsory", "Elective", "Open Elective", "Minor", "Project", "Optional"]
 YEAR_TO_SEMESTERS = {
     "1st Year": ["1", "2"],
     "2nd Year": ["3", "4"],
@@ -157,6 +159,44 @@ def init_database():
     """)
 
     cur.execute("""
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+        name TEXT PRIMARY KEY,
+        applied_at TEXT NOT NULL
+    )
+    """)
+
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS branches (
+        id TEXT PRIMARY KEY,
+        code TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+    )
+    """)
+
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS curriculum_versions (
+        id TEXT PRIMARY KEY,
+        version_code TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        effective_from TEXT,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+    )
+    """)
+
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS minor_streams (
+        id TEXT PRIMARY KEY,
+        stream_name TEXT UNIQUE NOT NULL,
+        description TEXT,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+    )
+    """)
+
+    cur.execute("""
     CREATE TABLE IF NOT EXISTS subjects (
         id TEXT PRIMARY KEY,
         code TEXT,
@@ -178,6 +218,12 @@ def init_database():
     _ensure_column(cur, "subjects", "location", "TEXT")
     _ensure_column(cur, "subjects", "is_active", "INTEGER NOT NULL DEFAULT 1")
     _ensure_column(cur, "subjects", "created_at", "TEXT")
+    _ensure_column(cur, "subjects", "credits", "REAL")
+    _ensure_column(cur, "subjects", "subject_category", "TEXT NOT NULL DEFAULT 'Compulsory'")
+    _ensure_column(cur, "subjects", "is_compulsory", "INTEGER NOT NULL DEFAULT 1")
+    _ensure_column(cur, "subjects", "minor_stream", "TEXT")
+    _ensure_column(cur, "subjects", "curriculum_version", "TEXT NOT NULL DEFAULT 'IIITNR-BTech-v1'")
+    _ensure_column(cur, "subjects", "needs_admin_verification", "INTEGER NOT NULL DEFAULT 0")
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS student_subjects (
@@ -253,6 +299,8 @@ def init_database():
     _ensure_column(cur, "students", "semester", "TEXT")
     _ensure_column(cur, "students", "section", "TEXT DEFAULT 'A'")
     _ensure_column(cur, "students", "created_at", "TEXT")
+    _ensure_column(cur, "students", "curriculum_version", "TEXT DEFAULT 'IIITNR-BTech-v1'")
+    _ensure_column(cur, "students", "selected_minor_stream", "TEXT")
 
     cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_students_roll_unique ON students(lower(roll_number)) WHERE roll_number IS NOT NULL AND roll_number != ''")
     cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_students_email_unique ON students(lower(email)) WHERE email IS NOT NULL AND email != ''")
@@ -416,6 +464,44 @@ def init_database():
     for sec in ("A", "B", "C"):
         cur.execute("INSERT OR IGNORE INTO configured_sections (section_name, created_at) VALUES (?, ?)", (sec, now_iso))
 
+    # One-time safe migration: classify pre-004 legacy/ad-hoc `subjects` rows as Legacy-Sample (non-compulsory)
+    # without deleting them or their historical attendance, and without touching future Admin additions.
+    cur.execute("SELECT 1 FROM schema_migrations WHERE name = '004_legacy_subject_split'")
+    if not cur.fetchone():
+        cur.execute("""
+        UPDATE subjects
+        SET curriculum_version = 'Legacy-Sample',
+            subject_category = 'Optional',
+            is_compulsory = 0
+        WHERE id NOT LIKE 'curr_%'
+        """)
+        cur.execute(
+            "INSERT OR IGNORE INTO schema_migrations (name, applied_at) VALUES ('004_legacy_subject_split', ?)",
+            (now_iso,),
+        )
+
+    # Seed official branches, curriculum versions, and multidisciplinary minor streams
+    for b in curriculum_data.OFFICIAL_BRANCHES:
+        cur.execute("""
+        INSERT OR IGNORE INTO branches (id, code, name, is_active, created_at)
+        VALUES (?, ?, ?, 1, ?)
+        """, (f"br_{b['code'].lower()}", b["code"], b["name"], now_iso))
+
+    cur.execute("""
+    INSERT OR IGNORE INTO curriculum_versions (id, version_code, name, effective_from, is_active, created_at)
+    VALUES ('cv_iiitnr_v1', 'IIITNR-BTech-v1', 'IIIT Naya Raipur B.Tech Curriculum', '2024', 1, ?)
+    """, (now_iso,))
+    cur.execute("""
+    INSERT OR IGNORE INTO curriculum_versions (id, version_code, name, effective_from, is_active, created_at)
+    VALUES ('cv_legacy', 'Legacy-Sample', 'Legacy Demo & Compatibility Courses', '2023', 1, ?)
+    """, (now_iso,))
+
+    for idx_ms, (ms_name, _ms_courses) in enumerate(curriculum_data.MINOR_STREAMS.items(), start=1):
+        cur.execute("""
+        INSERT OR IGNORE INTO minor_streams (id, stream_name, description, is_active, created_at)
+        VALUES (?, ?, ?, 1, ?)
+        """, (f"ms_{idx_ms:02d}", ms_name, f"Multidisciplinary Minor in {ms_name} (5 courses across Sem 3–7)", now_iso))
+
     # Seed deduplicated academic classes for (1st..4th Year) x (CSE, ECE, DSAI) x valid semesters
     class_id_map = {}
     for yr, sems in YEAR_TO_SEMESTERS.items():
@@ -489,6 +575,9 @@ def init_database():
                 room = COALESCE(room, ?),
                 department = COALESCE(department, ?),
                 is_active = COALESCE(is_active, 1),
+                subject_category = 'Optional',
+                is_compulsory = 0,
+                curriculum_version = 'Legacy-Sample',
                 created_at = COALESCE(created_at, ?)
             WHERE id = ?
             """, (scode, sname, scode, sname, cid, br, yr, sem, stype, room, room, br, now_iso, sid))
@@ -497,9 +586,59 @@ def init_database():
             INSERT INTO subjects (
                 id, code, name, faculty_id, faculty_name, department, room, total_held,
                 subject_code, subject_name, academic_class_id, branch, academic_year, semester,
-                subject_type, location, is_active, created_at
-            ) VALUES (?, ?, ?, 'fac_01', 'Dr. Marcus Vance', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                subject_type, location, is_active, subject_category, is_compulsory,
+                curriculum_version, needs_admin_verification, created_at
+            ) VALUES (?, ?, ?, 'fac_01', 'Dr. Marcus Vance', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'Optional', 0, 'Legacy-Sample', 0, ?)
             """, (sid, scode, sname, br, room, scode, sname, cid, br, yr, sem, stype, room, now_iso))
+
+    # Seed Official IIIT Naya Raipur B.Tech Curriculum + 6 Multidisciplinary Minor Streams
+    cur.execute("""
+    SELECT id, lower(COALESCE(subject_name, name, '')) as lname,
+           COALESCE(academic_class_id, '') as cid,
+           COALESCE(minor_stream, '') as ms,
+           COALESCE(curriculum_version, '') as cv
+    FROM subjects
+    WHERE COALESCE(curriculum_version, '') = 'IIITNR-BTech-v1'
+    """)
+    existing_curr_keys = {(r["lname"], r["cid"], r["ms"], r["cv"]): r["id"] for r in cur.fetchall()}
+
+    for entry in curriculum_data.iter_curriculum_entries():
+        cid = class_id_map[(entry["academic_year"], entry["branch"], entry["semester"])]
+        key = (
+            entry["subject_name"].lower(),
+            cid,
+            entry["minor_stream"] or "",
+            entry["curriculum_version"],
+        )
+        if key in existing_curr_keys:
+            continue
+        sub_uid = f"curr_{uuid.uuid5(uuid.NAMESPACE_DNS, f'{key[0]}|{key[1]}|{key[2]}|{key[3]}').hex[:10]}"
+        cur.execute("""
+        INSERT OR IGNORE INTO subjects (
+            id, code, name, faculty_id, faculty_name, department, room, total_held,
+            subject_code, subject_name, academic_class_id, branch, academic_year, semester,
+            subject_type, location, is_active, credits, subject_category, is_compulsory,
+            minor_stream, curriculum_version, needs_admin_verification, created_at
+        ) VALUES (?, NULL, ?, '', '', ?, '', 0, NULL, ?, ?, ?, ?, ?, ?, '', 1, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            sub_uid,
+            entry["subject_name"],
+            entry["branch"],
+            entry["subject_name"],
+            cid,
+            entry["branch"],
+            entry["academic_year"],
+            entry["semester"],
+            entry["subject_type"],
+            entry["credits"],
+            entry["subject_category"],
+            1 if entry["is_compulsory"] else 0,
+            entry["minor_stream"],
+            entry["curriculum_version"],
+            1 if entry["needs_admin_verification"] else 0,
+            now_iso,
+        ))
+        existing_curr_keys[key] = sub_uid
 
     # Deactivate/clean any orphan NULL-named legacy subjects so official catalogue stays clean
     cur.execute("""
@@ -603,16 +742,38 @@ def init_database():
             VALUES (?, ?, ?, ?, ?)
             """, (f"enr_{s['id']}_{cid}", s["id"], cid, sec, now_iso))
 
-            # Backfill official subjects ONLY for built-in demo students (stu_01..stu_05) who have no selections yet
-            if str(s["id"]).startswith("stu_0"):
-                cur.execute("SELECT COUNT(*) FROM student_subjects WHERE student_id = ?", (s["id"],))
-                if cur.fetchone()[0] == 0:
-                    cur.execute("SELECT id FROM subjects WHERE academic_class_id = ? AND COALESCE(is_active, 1) = 1", (cid,))
-                    for sub_row in cur.fetchall():
-                        cur.execute("""
-                        INSERT OR IGNORE INTO student_subjects (id, student_id, subject_id, academic_class_id, approval_status, created_at)
-                        VALUES (?, ?, ?, ?, 'APPROVED', ?)
-                        """, (f"ss_{s['id']}_{sub_row['id']}", s["id"], sub_row["id"], cid, now_iso))
+            # Ensure curriculum_version is set & automatically backfill compulsory IIITNR subjects
+            cur_ver = s["curriculum_version"] if "curriculum_version" in s.keys() and s["curriculum_version"] else curriculum_data.CURRICULUM_VERSION
+            sel_minor = s["selected_minor_stream"] if "selected_minor_stream" in s.keys() else None
+            cur.execute("""
+            UPDATE students SET curriculum_version = COALESCE(curriculum_version, ?) WHERE id = ?
+            """, (cur_ver, s["id"]))
+            cur.execute("""
+            SELECT id, subject_category FROM subjects
+            WHERE academic_class_id = ?
+              AND COALESCE(is_active, 1) = 1
+              AND COALESCE(is_compulsory, 1) = 1
+              AND COALESCE(curriculum_version, 'IIITNR-BTech-v1') = ?
+            """, (cid, cur_ver))
+            for sub_row in cur.fetchall():
+                cur.execute("""
+                INSERT OR IGNORE INTO student_subjects (id, student_id, subject_id, academic_class_id, approval_status, created_at)
+                VALUES (?, ?, ?, ?, 'APPROVED', ?)
+                """, (f"ss_{s['id']}_{sub_row['id']}", s["id"], sub_row["id"], cid, now_iso))
+
+            if sel_minor:
+                cur.execute("""
+                SELECT id FROM subjects
+                WHERE academic_class_id = ?
+                  AND COALESCE(is_active, 1) = 1
+                  AND minor_stream = ?
+                  AND COALESCE(curriculum_version, 'IIITNR-BTech-v1') = ?
+                """, (cid, sel_minor, cur_ver))
+                for m_row in cur.fetchall():
+                    cur.execute("""
+                    INSERT OR IGNORE INTO student_subjects (id, student_id, subject_id, academic_class_id, approval_status, created_at)
+                    VALUES (?, ?, ?, ?, 'APPROVED', ?)
+                    """, (f"ss_{s['id']}_{m_row['id']}", s["id"], m_row["id"], cid, now_iso))
 
     # Backfill existing active demo sessions to align with academic_class_id
     cur.execute("SELECT * FROM sessions WHERE status = 'active'")
@@ -760,7 +921,192 @@ def _auto_generate_subject_code(cur: sqlite3.Cursor, branch: str, semester: str,
     return f"{prefix}{semester}{random.randint(10, 99)}"
 
 
-def get_subjects_for_class(academic_year: str, branch: str, semester: str, active_only: bool = True) -> List[Dict[str, Any]]:
+def get_branches(active_only: bool = True) -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    sql = "SELECT * FROM branches"
+    if active_only:
+        sql += " WHERE is_active = 1"
+    sql += " ORDER BY CASE code WHEN 'CSE' THEN 0 WHEN 'DSAI' THEN 1 WHEN 'ECE' THEN 2 ELSE 3 END, code ASC"
+    cur.execute(sql)
+    rows = [dict(r) for r in cur.fetchall()]
+    for r in rows:
+        r["is_active"] = bool(r.get("is_active", 1))
+    conn.close()
+    return rows
+
+
+def get_active_branch_codes() -> List[str]:
+    rows = get_branches(active_only=True)
+    return [r["code"] for r in rows] or list(BRANCHES)
+
+
+def admin_add_branch(actor_role: str, code: str, name: str) -> Tuple[bool, str]:
+    if actor_role != "admin":
+        return False, "Unauthorized: Only administrators can add branches."
+    code_clean = re.sub(r"[^A-Za-z0-9_-]", "", (code or "").strip().upper())
+    name_clean = (name or "").strip()
+    if len(code_clean) < 2 or len(name_clean) < 3:
+        return False, "Please provide both a valid branch code (e.g. ME, CE) and full branch name."
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT id FROM branches WHERE upper(code) = ?", (code_clean,))
+    if cur.fetchone():
+        conn.close()
+        return False, f"Branch '{code_clean}' already exists."
+    cur.execute("""
+    INSERT INTO branches (id, code, name, is_active, created_at)
+    VALUES (?, ?, ?, 1, ?)
+    """, (f"br_{uuid.uuid4().hex[:8]}", code_clean, name_clean, now_iso))
+    for yr, sems in YEAR_TO_SEMESTERS.items():
+        for sem in sems:
+            cur.execute("""
+            INSERT OR IGNORE INTO academic_classes (id, academic_year, branch, semester, section, created_at)
+            VALUES (?, ?, ?, ?, NULL, ?)
+            """, (f"cls_{yr[0]}y_{code_clean.lower()}_s{sem}", yr, code_clean, sem, now_iso))
+    conn.commit()
+    conn.close()
+    return True, f"Official branch '{code_clean} — {name_clean}' added across all 8 semesters."
+
+
+def admin_toggle_branch(actor_role: str, code: str, is_active: bool) -> Tuple[bool, str]:
+    if actor_role != "admin":
+        return False, "Unauthorized: Only administrators can update branches."
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("UPDATE branches SET is_active = ? WHERE upper(code) = ?", (1 if is_active else 0, (code or "").strip().upper()))
+    affected = cur.rowcount
+    conn.commit()
+    conn.close()
+    return (affected > 0), ("Branch status updated." if affected else "Branch not found.")
+
+
+def get_curriculum_versions(active_only: bool = False) -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    sql = "SELECT * FROM curriculum_versions"
+    if active_only:
+        sql += " WHERE is_active = 1"
+    sql += " ORDER BY created_at ASC"
+    cur.execute(sql)
+    rows = [dict(r) for r in cur.fetchall()]
+    for r in rows:
+        r["is_active"] = bool(r.get("is_active", 1))
+    conn.close()
+    return rows
+
+
+def admin_add_curriculum_version(actor_role: str, version_code: str, name: str, effective_from: str = "") -> Tuple[bool, str]:
+    if actor_role != "admin":
+        return False, "Unauthorized: Only administrators can configure curriculum versions."
+    vcode = (version_code or "").strip()
+    vname = (name or "").strip()
+    if not vcode or not vname:
+        return False, "Version code and name are required."
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT id FROM curriculum_versions WHERE lower(version_code) = ?", (vcode.lower(),))
+    if cur.fetchone():
+        conn.close()
+        return False, f"Curriculum version '{vcode}' already exists."
+    cur.execute("""
+    INSERT INTO curriculum_versions (id, version_code, name, effective_from, is_active, created_at)
+    VALUES (?, ?, ?, ?, 1, ?)
+    """, (f"cv_{uuid.uuid4().hex[:8]}", vcode, vname, (effective_from or "").strip(), datetime.now(timezone.utc).isoformat()))
+    conn.commit()
+    conn.close()
+    return True, f"Curriculum version '{vcode}' created."
+
+
+def get_minor_streams(active_only: bool = True) -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    sql = "SELECT * FROM minor_streams"
+    if active_only:
+        sql += " WHERE is_active = 1"
+    sql += " ORDER BY id ASC"
+    cur.execute(sql)
+    rows = [dict(r) for r in cur.fetchall()]
+    for r in rows:
+        r["is_active"] = bool(r.get("is_active", 1))
+    conn.close()
+    return rows
+
+
+def admin_add_minor_stream(actor_role: str, stream_name: str, description: str = "") -> Tuple[bool, str]:
+    if actor_role != "admin":
+        return False, "Unauthorized: Only administrators can add minor streams."
+    sname = (stream_name or "").strip()
+    if len(sname) < 3:
+        return False, "Please provide a valid minor stream name."
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT id FROM minor_streams WHERE lower(stream_name) = ?", (sname.lower(),))
+    if cur.fetchone():
+        conn.close()
+        return False, f"Minor stream '{sname}' already exists."
+    cur.execute("""
+    INSERT INTO minor_streams (id, stream_name, description, is_active, created_at)
+    VALUES (?, ?, ?, 1, ?)
+    """, (f"ms_{uuid.uuid4().hex[:8]}", sname, (description or "").strip(), datetime.now(timezone.utc).isoformat()))
+    conn.commit()
+    conn.close()
+    return True, f"Multidisciplinary minor stream '{sname}' added."
+
+
+def get_minor_stream_courses(
+    minor_stream: Optional[str] = None,
+    branch: Optional[str] = None,
+    semester: Optional[str] = None,
+    active_only: bool = True,
+) -> List[Dict[str, Any]]:
+    """Returns minor courses separately from compulsory branch curricula."""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    sql = """
+    SELECT s.id, COALESCE(s.subject_code, s.code) as subject_code,
+           COALESCE(s.subject_name, s.name) as subject_name,
+           COALESCE(s.subject_type, 'Theory') as subject_type,
+           COALESCE(s.subject_category, 'Minor') as subject_category,
+           s.minor_stream, s.credits,
+           COALESCE(s.curriculum_version, 'IIITNR-BTech-v1') as curriculum_version,
+           COALESCE(s.needs_admin_verification, 0) as needs_admin_verification,
+           COALESCE(s.is_active, 1) as is_active,
+           s.academic_class_id, s.branch, s.academic_year, s.semester
+    FROM subjects s
+    WHERE s.minor_stream IS NOT NULL AND s.minor_stream != ''
+    """
+    params: List[Any] = []
+    if active_only:
+        sql += " AND COALESCE(s.is_active, 1) = 1"
+    if minor_stream and minor_stream != "All":
+        sql += " AND s.minor_stream = ?"
+        params.append(minor_stream)
+    if branch and branch != "All":
+        sql += " AND s.branch = ?"
+        params.append(normalize_branch(branch))
+    if semester and semester != "All":
+        sql += " AND s.semester = ?"
+        params.append(str(semester).strip())
+    sql += " ORDER BY s.minor_stream ASC, CAST(s.semester AS INTEGER) ASC, subject_name ASC"
+    cur.execute(sql, tuple(params))
+    rows = [dict(r) for r in cur.fetchall()]
+    for r in rows:
+        r["is_active"] = bool(r.get("is_active", 1))
+        r["needs_admin_verification"] = bool(r.get("needs_admin_verification", 0))
+    conn.close()
+    return rows
+
+
+def get_subjects_for_class(
+    academic_year: str,
+    branch: str,
+    semester: str,
+    active_only: bool = True,
+    include_minor_courses: bool = False,
+    curriculum_version: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Dynamically fetches official subjects from database matching (Year, Branch, Semester)."""
     br_clean = normalize_branch(branch)
     sem_clean = str(semester).strip()
@@ -770,6 +1116,11 @@ def get_subjects_for_class(academic_year: str, branch: str, semester: str, activ
     SELECT s.id, COALESCE(s.subject_code, s.code) as subject_code,
            COALESCE(s.subject_name, s.name) as subject_name,
            COALESCE(s.subject_type, 'Theory') as subject_type,
+           COALESCE(s.subject_category, 'Compulsory') as subject_category,
+           COALESCE(s.is_compulsory, 1) as is_compulsory,
+           s.minor_stream, s.credits,
+           COALESCE(s.curriculum_version, 'IIITNR-BTech-v1') as curriculum_version,
+           COALESCE(s.needs_admin_verification, 0) as needs_admin_verification,
            COALESCE(s.location, s.room, '') as location,
            COALESCE(s.is_active, 1) as is_active,
            s.academic_class_id, s.room, s.total_held,
@@ -778,15 +1129,39 @@ def get_subjects_for_class(academic_year: str, branch: str, semester: str, activ
     JOIN academic_classes ac ON s.academic_class_id = ac.id
     WHERE ac.academic_year = ? AND ac.branch = ? AND ac.semester = ?
     """
+    params: List[Any] = [academic_year, br_clean, sem_clean]
     if active_only:
         sql += " AND COALESCE(s.is_active, 1) = 1"
-    sql += " ORDER BY COALESCE(s.subject_name, s.name) ASC"
-    cur.execute(sql, (academic_year, br_clean, sem_clean))
+    if not include_minor_courses:
+        sql += " AND (s.minor_stream IS NULL OR s.minor_stream = '')"
+    if curriculum_version:
+        sql += " AND COALESCE(s.curriculum_version, 'IIITNR-BTech-v1') = ?"
+        params.append(curriculum_version)
+    sql += " ORDER BY COALESCE(s.is_compulsory, 1) DESC, CASE COALESCE(s.curriculum_version, 'IIITNR-BTech-v1') WHEN 'IIITNR-BTech-v1' THEN 0 ELSE 1 END, COALESCE(s.subject_name, s.name) ASC"
+    cur.execute(sql, tuple(params))
     rows = [dict(r) for r in cur.fetchall()]
     for r in rows:
         r["is_active"] = bool(r.get("is_active", 1))
+        r["is_compulsory"] = bool(r.get("is_compulsory", 1))
+        r["needs_admin_verification"] = bool(r.get("needs_admin_verification", 0))
     conn.close()
     return rows
+
+
+def get_curriculum_preview_for_class(
+    academic_year: str,
+    branch: str,
+    semester: str,
+    curriculum_version: str = "IIITNR-BTech-v1",
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Returns compulsory vs optional/elective subjects for registration preview without manual student entry."""
+    all_subs = get_subjects_for_class(
+        academic_year, branch, semester,
+        active_only=True, include_minor_courses=False, curriculum_version=curriculum_version,
+    )
+    compulsory = [s for s in all_subs if s.get("is_compulsory")]
+    optional = [s for s in all_subs if not s.get("is_compulsory")]
+    return {"compulsory": compulsory, "optional": optional}
 
 
 def get_all_subjects_catalog(
@@ -795,14 +1170,22 @@ def get_all_subjects_catalog(
     academic_year: Optional[str] = None,
     semester: Optional[str] = None,
     active_only: bool = False,
+    subject_category: Optional[str] = None,
+    curriculum_version: Optional[str] = None,
+    include_minor_courses: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Returns official subjects catalog with optional search & class filters."""
+    """Returns official subjects catalog with optional search & curriculum filters."""
     conn = get_db_connection()
     cur = conn.cursor()
     sql = """
     SELECT s.id, COALESCE(s.subject_code, s.code) as subject_code,
            COALESCE(s.subject_name, s.name) as subject_name,
            COALESCE(s.subject_type, 'Theory') as subject_type,
+           COALESCE(s.subject_category, 'Compulsory') as subject_category,
+           COALESCE(s.is_compulsory, 1) as is_compulsory,
+           s.minor_stream, s.credits,
+           COALESCE(s.curriculum_version, 'IIITNR-BTech-v1') as curriculum_version,
+           COALESCE(s.needs_admin_verification, 0) as needs_admin_verification,
            COALESCE(s.location, s.room, '') as location,
            COALESCE(s.is_active, 1) as is_active,
            s.academic_class_id, s.room, s.total_held, s.created_at,
@@ -816,6 +1199,8 @@ def get_all_subjects_catalog(
     params: List[Any] = []
     if active_only:
         sql += " AND COALESCE(s.is_active, 1) = 1"
+    if not include_minor_courses:
+        sql += " AND (s.minor_stream IS NULL OR s.minor_stream = '')"
     if academic_year and academic_year != "All":
         sql += " AND COALESCE(ac.academic_year, s.academic_year) = ?"
         params.append(academic_year)
@@ -825,16 +1210,24 @@ def get_all_subjects_catalog(
     if semester and semester != "All":
         sql += " AND COALESCE(ac.semester, s.semester) = ?"
         params.append(str(semester).strip())
+    if subject_category and subject_category != "All":
+        sql += " AND COALESCE(s.subject_category, 'Compulsory') = ?"
+        params.append(subject_category)
+    if curriculum_version and curriculum_version != "All":
+        sql += " AND COALESCE(s.curriculum_version, 'IIITNR-BTech-v1') = ?"
+        params.append(curriculum_version)
     if search_query and search_query.strip():
         q = f"%{search_query.strip().lower()}%"
-        sql += " AND (lower(COALESCE(s.subject_name, s.name)) LIKE ? OR lower(COALESCE(s.subject_code, s.code)) LIKE ?)"
-        params.extend([q, q])
+        sql += " AND (lower(COALESCE(s.subject_name, s.name)) LIKE ? OR lower(COALESCE(s.subject_code, s.code, '')) LIKE ? OR lower(COALESCE(s.minor_stream, '')) LIKE ?)"
+        params.extend([q, q, q])
 
-    sql += " ORDER BY academic_year, branch, semester, COALESCE(s.subject_name, s.name)"
+    sql += " ORDER BY COALESCE(s.curriculum_version, 'IIITNR-BTech-v1'), COALESCE(ac.academic_year, s.academic_year), COALESCE(ac.branch, s.branch), CAST(COALESCE(ac.semester, s.semester, '1') AS INTEGER), COALESCE(s.is_compulsory, 1) DESC, COALESCE(s.subject_name, s.name)"
     cur.execute(sql, tuple(params))
     rows = [dict(r) for r in cur.fetchall()]
     for r in rows:
         r["is_active"] = bool(r.get("is_active", 1))
+        r["is_compulsory"] = bool(r.get("is_compulsory", 1))
+        r["needs_admin_verification"] = bool(r.get("needs_admin_verification", 0))
     conn.close()
     return rows
 
@@ -850,6 +1243,12 @@ def admin_add_subject(
     location: Optional[str] = None,
     subject_type: str = "Theory",
     is_active: bool = True,
+    credits: Optional[float] = None,
+    subject_category: str = "Compulsory",
+    is_compulsory: bool = True,
+    minor_stream: Optional[str] = None,
+    curriculum_version: str = "IIITNR-BTech-v1",
+    allow_blank_code: bool = False,
 ) -> Tuple[bool, Optional[str], str]:
     if actor_role != "admin":
         return False, None, "Unauthorized: Only administrators can add subjects."
@@ -857,42 +1256,64 @@ def admin_add_subject(
         return False, None, "Subject name is required."
     if subject_type not in SUBJECT_TYPES:
         subject_type = "Theory"
+    cat_clean = subject_category if subject_category in SUBJECT_CATEGORIES else ("Minor" if minor_stream else ("Compulsory" if is_compulsory else "Elective"))
     ok_c, cid, c_msg = get_or_create_academic_class(academic_year, branch, semester)
     if not ok_c:
         return False, None, c_msg
 
     br_clean = normalize_branch(branch)
     loc_clean = (location or room or "Room 101").strip() or "Room 101"
+    ms_clean = (minor_stream or "").strip() or None
+    if ms_clean:
+        is_compulsory = False
+        cat_clean = "Minor"
+    cv_clean = (curriculum_version or curriculum_data.CURRICULUM_VERSION).strip()
     conn = get_db_connection()
     cur = conn.cursor()
 
-    code_clean = subject_code.strip().upper() if subject_code and subject_code.strip() else _auto_generate_subject_code(cur, br_clean, semester, subject_name)
+    raw_code = (subject_code or "").strip().upper()
+    if raw_code:
+        code_clean: Optional[str] = raw_code
+    elif allow_blank_code:
+        code_clean = None
+    else:
+        code_clean = _auto_generate_subject_code(cur, br_clean, semester, subject_name)
 
-    cur.execute(
-        "SELECT id FROM subjects WHERE academic_class_id = ? AND (lower(COALESCE(subject_code, code)) = ? OR lower(COALESCE(subject_name, name)) = ?)",
-        (cid, code_clean.lower(), subject_name.strip().lower()),
-    )
+    if code_clean:
+        cur.execute(
+            "SELECT id FROM subjects WHERE academic_class_id = ? AND (lower(COALESCE(subject_code, code, '')) = ? OR (lower(COALESCE(subject_name, name)) = ? AND COALESCE(minor_stream, '') = ? AND COALESCE(curriculum_version, 'IIITNR-BTech-v1') = ?))",
+            (cid, code_clean.lower(), subject_name.strip().lower(), ms_clean or "", cv_clean),
+        )
+    else:
+        cur.execute(
+            "SELECT id FROM subjects WHERE academic_class_id = ? AND lower(COALESCE(subject_name, name)) = ? AND COALESCE(minor_stream, '') = ? AND COALESCE(curriculum_version, 'IIITNR-BTech-v1') = ?",
+            (cid, subject_name.strip().lower(), ms_clean or "", cv_clean),
+        )
     if cur.fetchone():
         conn.close()
-        return False, None, f"Subject '{subject_name.strip()}' or code '{code_clean}' already exists for {academic_year} {br_clean} Sem {semester}."
+        return False, None, f"Subject '{subject_name.strip()}' already exists for {academic_year} {br_clean} Sem {semester}."
 
     sid = f"sub_{uuid.uuid4().hex[:8]}"
     now_iso = datetime.now(timezone.utc).isoformat()
+    needs_verif = 1 if (code_clean is None or credits is None) else 0
     cur.execute("""
     INSERT INTO subjects (
         id, code, name, faculty_id, faculty_name, department, room, total_held,
         subject_code, subject_name, academic_class_id, branch, academic_year, semester,
-        subject_type, location, is_active, created_at
-    ) VALUES (?, ?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        subject_type, location, is_active, credits, subject_category, is_compulsory,
+        minor_stream, curriculum_version, needs_admin_verification, created_at
+    ) VALUES (?, ?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         sid, code_clean, subject_name.strip(),
         br_clean, loc_clean,
         code_clean, subject_name.strip(), cid, br_clean, academic_year, str(semester).strip(),
-        subject_type, loc_clean, 1 if is_active else 0, now_iso,
+        subject_type, loc_clean, 1 if is_active else 0, credits, cat_clean,
+        1 if is_compulsory else 0, ms_clean, cv_clean, needs_verif, now_iso,
     ))
     conn.commit()
     conn.close()
-    return True, sid, f"Official subject '{code_clean} — {subject_name.strip()}' added to {academic_year} {br_clean} Sem {semester}."
+    code_disp = code_clean or "TBD"
+    return True, sid, f"Official subject '{code_disp} — {subject_name.strip()}' added to {academic_year} {br_clean} Sem {semester}."
 
 
 def admin_update_subject(
@@ -906,30 +1327,54 @@ def admin_update_subject(
     subject_type: str = "Theory",
     location: str = "Room 101",
     is_active: bool = True,
+    credits: Optional[float] = None,
+    subject_category: Optional[str] = None,
+    is_compulsory: Optional[bool] = None,
+    minor_stream: Optional[str] = None,
+    curriculum_version: Optional[str] = None,
+    allow_blank_code: bool = False,
 ) -> Tuple[bool, str]:
     if actor_role != "admin":
         return False, "Unauthorized: Only administrators can edit subjects."
-    if not subject_code.strip() or not subject_name.strip():
+    if not subject_name.strip():
+        return False, "Subject name is required."
+    code_val = (subject_code or "").strip().upper() or None
+    if code_val is None and not allow_blank_code:
         return False, "Subject code and name are required."
     ok_c, cid, c_msg = get_or_create_academic_class(academic_year, branch, semester)
     if not ok_c:
         return False, c_msg
     br_clean = normalize_branch(branch)
-    loc_clean = (location or "").strip() or "Room 101"
+    loc_clean = (location or "").strip() or ""
     conn = get_db_connection()
     cur = conn.cursor()
+    cur.execute("SELECT credits, subject_category, is_compulsory, minor_stream, curriculum_version FROM subjects WHERE id = ?", (subject_id,))
+    existing = cur.fetchone()
+    if not existing:
+        conn.close()
+        return False, "Subject not found."
+    final_credits = credits if credits is not None else existing["credits"]
+    final_cat = subject_category if subject_category in SUBJECT_CATEGORIES else (existing["subject_category"] or "Compulsory")
+    final_comp = (1 if is_compulsory else 0) if is_compulsory is not None else existing["is_compulsory"]
+    final_ms = ((minor_stream or "").strip() or None) if minor_stream is not None else existing["minor_stream"]
+    final_cv = ((curriculum_version or "").strip() or existing["curriculum_version"] or curriculum_data.CURRICULUM_VERSION)
+    needs_verif = 1 if (code_val is None or final_credits is None) else 0
+
     cur.execute("""
     UPDATE subjects
     SET code = ?, name = ?, subject_code = ?, subject_name = ?, academic_class_id = ?,
         department = ?, branch = ?, academic_year = ?, semester = ?,
-        subject_type = ?, location = ?, room = ?, is_active = ?
+        subject_type = ?, location = ?, room = ?, is_active = ?,
+        credits = ?, subject_category = ?, is_compulsory = ?, minor_stream = ?,
+        curriculum_version = ?, needs_admin_verification = ?
     WHERE id = ?
     """, (
-        subject_code.strip().upper(), subject_name.strip(),
-        subject_code.strip().upper(), subject_name.strip(), cid,
+        code_val, subject_name.strip(),
+        code_val, subject_name.strip(), cid,
         br_clean, br_clean, academic_year, str(semester).strip(),
         subject_type if subject_type in SUBJECT_TYPES else "Theory",
-        loc_clean, loc_clean, 1 if is_active else 0, subject_id,
+        loc_clean, loc_clean, 1 if is_active else 0,
+        final_credits, final_cat, final_comp, final_ms, final_cv, needs_verif, subject_id,
     ))
     affected = cur.rowcount
     conn.commit()
@@ -990,6 +1435,7 @@ def validate_student_registration(
     section: str,
     password: str,
     confirm_password: str,
+    academic_year: Optional[str] = None,
 ) -> Tuple[bool, str]:
     if not full_name or len(full_name.strip()) < 2:
         return False, "Please enter your full name (at least 2 characters)."
@@ -1002,10 +1448,19 @@ def validate_student_registration(
         return False, "Please enter a valid phone number (10 to 15 digits)."
     if not department or not department.strip():
         return False, "Please select your Department."
-    if not branch or not branch.strip():
-        return False, "Please select your Branch."
-    if not semester or str(semester).strip() not in SEMESTER_TO_YEAR:
+    active_branches = get_active_branch_codes()
+    br_norm = normalize_branch(branch)
+    if not branch or not branch.strip() or (active_branches and br_norm not in active_branches):
+        return False, f"Please select a valid active Branch ({', '.join(active_branches)})."
+    sem_clean = str(semester or "").strip()
+    if sem_clean not in SEMESTER_TO_YEAR:
         return False, "Please select a valid Semester (1-8)."
+    if academic_year is not None and str(academic_year).strip():
+        ay_clean = str(academic_year).strip()
+        if ay_clean not in YEAR_TO_SEMESTERS:
+            return False, f"Invalid Academic Year '{ay_clean}'."
+        if sem_clean not in YEAR_TO_SEMESTERS[ay_clean]:
+            return False, f"Semester {sem_clean} is not valid for {ay_clean} (expected Semester {' or '.join(YEAR_TO_SEMESTERS[ay_clean])})."
     if not password or len(password) < 6:
         return False, "Password must be at least 6 characters long."
     if not (any(c.isalpha() for c in password) and any(c.isdigit() for c in password)):
@@ -1028,9 +1483,11 @@ def register_student(
     confirm_password: str,
     academic_year: Optional[str] = None,
     selected_subject_ids: Optional[List[str]] = None,
+    selected_minor_stream: Optional[str] = None,
 ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
     valid, val_msg = validate_student_registration(
-        full_name, roll_number, email, phone, department, branch, semester, section, password, confirm_password
+        full_name, roll_number, email, phone, department, branch, semester, section, password, confirm_password,
+        academic_year=academic_year,
     )
     if not valid:
         return False, None, val_msg
@@ -1040,10 +1497,10 @@ def register_student(
     email_clean = email.strip().lower()
     phone_clean = phone.strip()
     sem_clean = str(semester).strip()
-    acad_year = SEMESTER_TO_YEAR[sem_clean]
-    acad_year = academic_year if academic_year in ACADEMIC_YEARS and sem_clean in YEAR_TO_SEMESTERS[academic_year] else SEMESTER_TO_YEAR[sem_clean]
+    acad_year = academic_year if academic_year in ACADEMIC_YEARS else SEMESTER_TO_YEAR[sem_clean]
     branch_clean = normalize_branch(branch)
     section_clean = (normalize_section(section) or "A").upper()
+    minor_clean = (selected_minor_stream or "").strip() or None
 
     conn = get_db_connection()
     cur = conn.cursor()
@@ -1088,17 +1545,19 @@ def register_student(
         cur.execute("""
         INSERT INTO users (id, name, email, password_hash, role, department, roll_no, created_at)
         VALUES (?, ?, ?, ?, 'student', ?, ?, ?)
-        """, (student_id, name_clean, email_clean, pwd_hash, department.strip(), roll_clean, now_iso))
+        """, (student_id, name_clean, email_clean, pwd_hash, branch_clean, roll_clean, now_iso))
 
         cur.execute("""
         INSERT INTO students (
             id, name, roll_no, email, overall_pct, photo_path,
-            auth_user_id, full_name, roll_number, phone, department, branch, academic_year, semester, section, created_at
-        ) VALUES (?, ?, ?, ?, 100, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            auth_user_id, full_name, roll_number, phone, department, branch, academic_year, semester, section,
+            curriculum_version, selected_minor_stream, created_at
+        ) VALUES (?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             student_id, name_clean, roll_clean, email_clean,
             auth_user_id, name_clean, roll_clean, phone_clean,
-            department.strip(), branch_clean, acad_year, sem_clean, section_clean, now_iso,
+            branch_clean, branch_clean, acad_year, sem_clean, section_clean,
+            curriculum_data.CURRICULUM_VERSION, minor_clean, now_iso,
         ))
 
         cur.execute("""
@@ -1113,8 +1572,12 @@ def register_student(
 
     conn.close()
 
+    # Automatically assign official compulsory curriculum subjects for (branch, academic_year, semester)
+    sync_res = sync_student_curriculum_subjects(student_id)
+
+    # Also enroll any optional/elective subjects explicitly supplied by registration/caller without wiping synced compulsory ones
     if selected_subject_ids:
-        save_student_subjects(student_id, selected_subject_ids)
+        add_student_subjects_incremental(student_id, selected_subject_ids)
 
     return True, {
         "id": student_id,
@@ -1124,7 +1587,7 @@ def register_student(
         "email": email_clean,
         "phone": phone_clean,
         "role": "student",
-        "department": department.strip(),
+        "department": branch_clean,
         "branch": branch_clean,
         "academic_year": acad_year,
         "academic_class_id": class_id,
@@ -1132,19 +1595,262 @@ def register_student(
         "section": section_clean,
         "roll_no": roll_clean,
         "roll_number": roll_clean,
+        "curriculum_version": curriculum_data.CURRICULUM_VERSION,
+        "selected_minor_stream": minor_clean,
+        "synced_subjects_count": sync_res.get("total_compulsory_enrolled", 0),
         "face_enrolled": False,
-    }, "Student registration completed! Please enroll your face to continue."
+    }, "Student registration completed! Curriculum subjects assigned automatically. Please enroll your face to continue."
 
 
-# ---------------- STUDENT SUBJECT SELECTION & SUBJECT REQUESTS ----------------
+# ---------------- AUTOMATIC CURRICULUM SYNC & SUBJECT MANAGEMENT ----------------
 
-def update_student_academic_class(student_id: str, branch: str, semester: str, section: str) -> Tuple[bool, str]:
-    """Updates student's Branch / Semester (Academic Year) / Section and academic enrollment."""
+def sync_student_curriculum_subjects(student_id: str) -> Dict[str, Any]:
+    """
+    Automatically identifies a student's (branch, academic_year, semester, curriculum_version),
+    fetches active compulsory official curriculum subjects for that exact class, and creates
+    any missing `student_subjects` links idempotently without duplicating enrollments or
+    deleting previous attendance history.
+    """
+    if not student_id:
+        return {"synced_added": 0, "total_compulsory_enrolled": 0, "has_curriculum": False}
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("""
+    SELECT id, branch, department, academic_year, semester, section,
+           COALESCE(curriculum_version, 'IIITNR-BTech-v1') as curriculum_version,
+           selected_minor_stream
+    FROM students
+    WHERE id = ?
+    """, (student_id,))
+    srow = cur.fetchone()
+    if not srow:
+        conn.close()
+        return {"synced_added": 0, "total_compulsory_enrolled": 0, "has_curriculum": False}
+
+    sem = str(srow["semester"] or "").strip()
+    if sem not in SEMESTER_TO_YEAR:
+        conn.close()
+        return {"synced_added": 0, "total_compulsory_enrolled": 0, "has_curriculum": False}
+
+    yr = srow["academic_year"] if srow["academic_year"] in ACADEMIC_YEARS and sem in YEAR_TO_SEMESTERS[srow["academic_year"]] else SEMESTER_TO_YEAR[sem]
+    br = normalize_branch(srow["branch"] or srow["department"] or "CSE")
+    sec = (normalize_section(srow["section"]) or "A").upper()
+    cur_ver = srow["curriculum_version"] or curriculum_data.CURRICULUM_VERSION
+    sel_minor = (srow["selected_minor_stream"] or "").strip() or None
+    conn.close()
+
+    ok_c, cid, _ = get_or_create_academic_class(yr, br, sem)
+    if not ok_c or not cid:
+        return {"synced_added": 0, "total_compulsory_enrolled": 0, "has_curriculum": False}
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn = get_db_connection()
+    cur = conn.cursor()
+    # Ensure normalized student enrollment row points to current academic_class_id
+    cur.execute("SELECT id FROM student_enrollments WHERE student_id = ? AND academic_class_id = ?", (student_id, cid))
+    if not cur.fetchone():
+        cur.execute("DELETE FROM student_enrollments WHERE student_id = ?", (student_id,))
+        cur.execute("""
+        INSERT INTO student_enrollments (id, student_id, academic_class_id, section, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        """, (f"enr_{uuid.uuid4().hex[:10]}", student_id, cid, sec, now_iso))
+
+    # Fetch active compulsory subjects for this exact branch + academic_year + semester + curriculum_version
+    cur.execute("""
+    SELECT id FROM subjects
+    WHERE academic_class_id = ?
+      AND COALESCE(is_active, 1) = 1
+      AND COALESCE(is_compulsory, 1) = 1
+      AND (minor_stream IS NULL OR minor_stream = '')
+      AND COALESCE(curriculum_version, 'IIITNR-BTech-v1') = ?
+    """, (cid, cur_ver))
+    compulsory_rows = cur.fetchall()
+
+    added = 0
+    for r in compulsory_rows:
+        cur.execute("""
+        INSERT OR IGNORE INTO student_subjects (id, student_id, subject_id, academic_class_id, approval_status, created_at)
+        VALUES (?, ?, ?, ?, 'APPROVED', ?)
+        """, (f"ss_{uuid.uuid4().hex[:10]}", student_id, r["id"], cid, now_iso))
+        if cur.rowcount > 0:
+            added += 1
+
+    # Also auto-enroll chosen minor stream course for this semester if student has selected_minor_stream
+    if sel_minor:
+        cur.execute("""
+        SELECT id FROM subjects
+        WHERE academic_class_id = ?
+          AND COALESCE(is_active, 1) = 1
+          AND minor_stream = ?
+          AND COALESCE(curriculum_version, 'IIITNR-BTech-v1') = ?
+        """, (cid, sel_minor, cur_ver))
+        for mr in cur.fetchall():
+            cur.execute("""
+            INSERT OR IGNORE INTO student_subjects (id, student_id, subject_id, academic_class_id, approval_status, created_at)
+            VALUES (?, ?, ?, ?, 'APPROVED', ?)
+            """, (f"ss_{uuid.uuid4().hex[:10]}", student_id, mr["id"], cid, now_iso))
+            if cur.rowcount > 0:
+                added += 1
+
+    cur.execute("""
+    SELECT COUNT(*) FROM student_subjects
+    WHERE student_id = ? AND academic_class_id = ? AND approval_status = 'APPROVED'
+    """, (student_id, cid))
+    total_enrolled = cur.fetchone()[0]
+
+    conn.commit()
+    conn.close()
+    return {
+        "synced_added": added,
+        "total_compulsory_enrolled": total_enrolled,
+        "has_curriculum": len(compulsory_rows) > 0,
+        "class_id": cid,
+        "branch": br,
+        "academic_year": yr,
+        "semester": sem,
+    }
+
+
+def add_student_subjects_incremental(student_id: str, subject_ids: List[str]) -> Tuple[bool, str]:
+    """Incrementally links validated active class subjects without removing auto-enrolled compulsory ones."""
+    prof = get_student_profile(student_id)
+    class_id = prof.get("academic_class_id")
+    if not class_id:
+        return False, "Student academic class enrollment not found."
+    unique_ids = list(dict.fromkeys([str(sid).strip() for sid in (subject_ids or []) if str(sid).strip()]))
+    if not unique_ids:
+        return True, "No extra subjects to add."
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+    placeholders = ",".join("?" for _ in unique_ids)
+    cur.execute(f"""
+    SELECT id, academic_class_id, COALESCE(is_active, 1) as is_active, COALESCE(subject_name, name) as subject_name
+    FROM subjects
+    WHERE id IN ({placeholders})
+    """, tuple(unique_ids))
+    found = {r["id"]: dict(r) for r in cur.fetchall()}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    added = 0
+    for sid in unique_ids:
+        if sid not in found:
+            conn.close()
+            return False, f"Subject '{sid}' does not exist in the official catalogue."
+        sinfo = found[sid]
+        if not bool(sinfo["is_active"]) or str(sinfo["academic_class_id"]) != str(class_id):
+            conn.close()
+            return False, f"Subject '{sinfo['subject_name']}' is not active for your class."
+        cur.execute("""
+        INSERT OR IGNORE INTO student_subjects (id, student_id, subject_id, academic_class_id, approval_status, created_at)
+        VALUES (?, ?, ?, ?, 'APPROVED', ?)
+        """, (f"ss_{uuid.uuid4().hex[:10]}", student_id, sid, class_id, now_iso))
+        if cur.rowcount > 0:
+            added += 1
+    conn.commit()
+    conn.close()
+    return True, f"Linked {added} subject(s) to your profile."
+
+
+def set_student_minor_stream(student_id: str, minor_stream: Optional[str]) -> Tuple[bool, str]:
+    """Updates a student's selected Multidisciplinary Minor Stream and syncs matching course."""
+    ms_clean = (minor_stream or "").strip() or None
+    conn = get_db_connection()
+    cur = conn.cursor()
+    if ms_clean:
+        cur.execute("SELECT stream_name FROM minor_streams WHERE stream_name = ? AND is_active = 1", (ms_clean,))
+        if not cur.fetchone():
+            conn.close()
+            return False, f"Minor stream '{ms_clean}' is not active or does not exist."
+
+    # Remove previously selected specific minor-stream courses for student's current enrollment so switching minors stays clean
+    cur.execute("""
+    DELETE FROM student_subjects
+    WHERE student_id = ?
+      AND subject_id IN (SELECT id FROM subjects WHERE minor_stream IS NOT NULL AND minor_stream != '')
+    """, (student_id,))
+    cur.execute("UPDATE students SET selected_minor_stream = ? WHERE id = ?", (ms_clean, student_id))
+    conn.commit()
+    conn.close()
+    sync_student_curriculum_subjects(student_id)
+    if ms_clean:
+        return True, f"Minor stream set to '{ms_clean}'."
+    return True, "Minor stream preference cleared."
+
+
+def admin_assign_student_minor_stream(actor_role: str, student_id: str, minor_stream: Optional[str]) -> Tuple[bool, str]:
+    if actor_role != "admin":
+        return False, "Unauthorized: Only administrators can assign minor streams here."
+    return set_student_minor_stream(student_id, minor_stream)
+
+
+def save_student_electives_and_minor(
+    student_id: str,
+    optional_subject_ids: List[str],
+    minor_stream: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Saves optional/elective subjects + minor stream while preserving all compulsory curriculum subjects."""
+    if minor_stream is not None:
+        ok_m, m_msg = set_student_minor_stream(student_id, minor_stream)
+        if not ok_m:
+            return False, m_msg
+    sync_student_curriculum_subjects(student_id)
+
+    prof = get_student_profile(student_id)
+    class_id = prof.get("academic_class_id")
+    if not class_id:
+        return False, "Student academic class not found."
+
+    unique_opt = list(dict.fromkeys([str(sid).strip() for sid in (optional_subject_ids or []) if str(sid).strip()]))
+    conn = get_db_connection()
+    cur = conn.cursor()
+    # Replace only non-compulsory, non-minor-stream optional selections in current class
+    cur.execute("""
+    DELETE FROM student_subjects
+    WHERE student_id = ? AND academic_class_id = ?
+      AND subject_id IN (
+          SELECT id FROM subjects
+          WHERE COALESCE(is_compulsory, 1) = 0 AND (minor_stream IS NULL OR minor_stream = '')
+      )
+    """, (student_id, class_id))
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for sid in unique_opt:
+        cur.execute("SELECT academic_class_id, COALESCE(is_active, 1) as is_active FROM subjects WHERE id = ?", (sid,))
+        sr = cur.fetchone()
+        if sr and bool(sr["is_active"]) and str(sr["academic_class_id"]) == str(class_id):
+            cur.execute("""
+            INSERT OR IGNORE INTO student_subjects (id, student_id, subject_id, academic_class_id, approval_status, created_at)
+            VALUES (?, ?, ?, ?, 'APPROVED', ?)
+            """, (f"ss_{uuid.uuid4().hex[:10]}", student_id, sid, class_id, now_iso))
+    conn.commit()
+    conn.close()
+    return True, f"Saved {len(unique_opt)} optional/elective subject(s) alongside your compulsory curriculum."
+
+
+def update_student_academic_class(
+    student_id: str,
+    branch: str,
+    semester: str,
+    section: str,
+    academic_year: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """
+    Updates student's Branch / Academic Year / Semester / Section, re-syncs official
+    compulsory curriculum subjects for the new class, and preserves all prior attendance history.
+    """
     sem_clean = str(semester).strip()
     if sem_clean not in SEMESTER_TO_YEAR:
         return False, "Invalid semester (1-8)."
     yr = SEMESTER_TO_YEAR[sem_clean]
+    if academic_year is not None and str(academic_year).strip():
+        ay = str(academic_year).strip()
+        if ay not in YEAR_TO_SEMESTERS or sem_clean not in YEAR_TO_SEMESTERS[ay]:
+            return False, f"Semester {sem_clean} does not belong to {ay}."
+        yr = ay
+    active_branches = get_active_branch_codes()
     br = normalize_branch(branch)
+    if active_branches and br not in active_branches:
+        return False, f"Invalid branch '{br}'."
     sec = (normalize_section(section) or "A").upper()
     ok_c, cid, c_msg = get_or_create_academic_class(yr, br, sem_clean)
     if not ok_c:
@@ -1154,8 +1860,8 @@ def update_student_academic_class(student_id: str, branch: str, semester: str, s
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("""
-    UPDATE students SET branch = ?, academic_year = ?, semester = ?, section = ? WHERE id = ?
-    """, (br, yr, sem_clean, sec, student_id))
+    UPDATE students SET branch = ?, department = ?, academic_year = ?, semester = ?, section = ? WHERE id = ?
+    """, (br, br, yr, sem_clean, sec, student_id))
     cur.execute("DELETE FROM student_enrollments WHERE student_id = ?", (student_id,))
     cur.execute("""
     INSERT INTO student_enrollments (id, student_id, academic_class_id, section, created_at)
@@ -1163,7 +1869,12 @@ def update_student_academic_class(student_id: str, branch: str, semester: str, s
     """, (f"enr_{uuid.uuid4().hex[:10]}", student_id, cid, sec, now_iso))
     conn.commit()
     conn.close()
-    return True, f"Academic class updated to {yr} {br} Sem {sem_clean} (Section {sec})."
+
+    sync_res = sync_student_curriculum_subjects(student_id)
+    return True, (
+        f"Academic class updated to {yr} {br} Sem {sem_clean} (Section {sec}). "
+        f"Enrolled {sync_res.get('total_compulsory_enrolled', 0)} curriculum subject(s); prior attendance history preserved."
+    )
 
 
 def get_student_matching_official_subjects(student_id: str) -> List[Dict[str, Any]]:
@@ -1176,7 +1887,7 @@ def get_student_matching_official_subjects(student_id: str) -> List[Dict[str, An
     br = normalize_branch(prof.get("branch") or prof.get("department") or "CSE")
     sem = str(prof.get("semester") or "5").strip()
 
-    official = get_subjects_for_class(yr, br, sem, active_only=True)
+    official = get_subjects_for_class(yr, br, sem, active_only=True, include_minor_courses=False)
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute(
@@ -1193,7 +1904,7 @@ def get_student_matching_official_subjects(student_id: str) -> List[Dict[str, An
 
 def save_student_subjects(student_id: str, subject_ids: List[str]) -> Tuple[bool, str]:
     """
-    Saves a student's official subject selections in `student_subjects`.
+    Saves explicit official subject selections in `student_subjects` for the student's class.
     Validates that every subject is active AND belongs to the student's exact `academic_class_id`.
     Prevents duplicate enrollments.
     """
@@ -1248,27 +1959,52 @@ def save_student_subjects(student_id: str, subject_ids: List[str]) -> Tuple[bool
 
 def get_student_enrolled_subjects_with_stats(student_id: str) -> List[Dict[str, Any]]:
     """
-    Returns ONLY the student's actual enrolled official active subjects from `student_subjects`,
-    with real held-session counts and real attendance percentages (never hardcoded/fake numbers).
+    Returns the student's actual enrolled active official subjects for their current academic class
+    from `student_subjects`, with real held-session counts and attendance percentages.
+    Never returns 100% when classes_held == 0 (`percentage` is None -> 'No attendance records yet').
     """
     prof = get_student_profile(student_id)
     stu_sec = str(prof.get("section") or "A").upper()
+    cur_class_id = prof.get("academic_class_id")
+    sel_minor = (prof.get("selected_minor_stream") or "").strip() or None
+
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("""
+    sql = """
     SELECT ss.id as enrollment_id, ss.academic_class_id, ss.approval_status,
            sub.id, COALESCE(sub.subject_code, sub.code) as subject_code,
            COALESCE(sub.subject_name, sub.name) as subject_name,
            COALESCE(sub.subject_type, 'Theory') as subject_type,
+           COALESCE(sub.subject_category, 'Compulsory') as subject_category,
+           COALESCE(sub.is_compulsory, 1) as is_compulsory,
+           sub.minor_stream, sub.credits,
+           COALESCE(sub.curriculum_version, 'IIITNR-BTech-v1') as curriculum_version,
+           COALESCE(sub.needs_admin_verification, 0) as needs_admin_verification,
            COALESCE(sub.location, sub.room, '') as location,
            ac.academic_year, ac.branch, ac.semester
     FROM student_subjects ss
     JOIN subjects sub ON ss.subject_id = sub.id
     JOIN academic_classes ac ON ss.academic_class_id = ac.id
     WHERE ss.student_id = ? AND ss.approval_status = 'APPROVED' AND COALESCE(sub.is_active, 1) = 1
-    ORDER BY subject_code ASC, subject_name ASC
-    """, (student_id,))
-    subjects = [dict(r) for r in cur.fetchall()]
+    """
+    params: List[Any] = [student_id]
+    if cur_class_id:
+        sql += " AND ss.academic_class_id = ?"
+        params.append(cur_class_id)
+    sql += " ORDER BY COALESCE(sub.is_compulsory, 1) DESC, COALESCE(sub.subject_name, sub.name) ASC"
+    cur.execute(sql, tuple(params))
+    raw_subjects = [dict(r) for r in cur.fetchall()]
+
+    # If the student has selected a specific minor stream course in this class, suppress generic "Multidisciplinary Minor - *" placeholder unless it has records
+    has_specific_minor = any(bool(s.get("minor_stream")) for s in raw_subjects) if sel_minor else False
+    subjects = []
+    for sub in raw_subjects:
+        sname = sub.get("subject_name") or ""
+        if has_specific_minor and sname.lower().startswith("multidisciplinary minor -") and not sub.get("minor_stream"):
+            continue
+        sub["is_compulsory"] = bool(sub.get("is_compulsory", 1))
+        sub["needs_admin_verification"] = bool(sub.get("needs_admin_verification", 0))
+        subjects.append(sub)
 
     for sub in subjects:
         # Count actual sessions held for this subject + student's class & section
@@ -1281,23 +2017,43 @@ def get_student_enrolled_subjects_with_stats(student_id: str) -> List[Dict[str, 
         """, (sub["id"], sub["academic_class_id"], stu_sec))
         held_sessions = {r["id"] for r in cur.fetchall()}
 
-        # Also include any attendance_records logged for this student & subject
+        # Include attendance_records for this student & subject
         cur.execute("""
         SELECT session_id, upper(attendance_status) as att_stat
         FROM attendance_records
         WHERE student_id = ? AND subject_id = ?
         """, (student_id, sub["id"]))
         rec_rows = cur.fetchall()
-        attended = 0
+        attended_sessions = set()
         for rr in rec_rows:
             held_sessions.add(rr["session_id"])
             if rr["att_stat"] in ("PRESENT", "LATE"):
-                attended += 1
+                attended_sessions.add(rr["session_id"])
+
+        # Include legacy `attendance` table rows (avoiding double counting any session_id already in attendance_records)
+        cur.execute("""
+        SELECT COALESCE(session_id, id) as sess_key, upper(COALESCE(status, '')) as att_stat
+        FROM attendance
+        WHERE student_id = ? AND subject_id = ?
+        """, (student_id, sub["id"]))
+        for lr in cur.fetchall():
+            sk = lr["sess_key"]
+            held_sessions.add(sk)
+            if lr["att_stat"] in ("PRESENT", "LATE"):
+                attended_sessions.add(sk)
 
         total_held = len(held_sessions)
+        attended = len(attended_sessions)
+        pct = round((attended / total_held) * 100.0, 1) if total_held > 0 else None
         sub["total_held"] = total_held
         sub["attended"] = attended
-        sub["percentage"] = round((attended / total_held) * 100.0, 1) if total_held > 0 else None
+        sub["percentage"] = pct
+        if total_held == 0 or pct is None:
+            sub["attendance_status"] = "No Records"
+        elif pct >= 75.0:
+            sub["attendance_status"] = "Safe"
+        else:
+            sub["attendance_status"] = "Warning"
 
     conn.close()
     return subjects
@@ -1874,13 +2630,14 @@ def register_user(name: str, email: str, password: str, role: str, department: s
     """, (user_id, name.strip(), email_clean, pwd_hash, department, roll_no, now_iso))
     cur.execute("""
     INSERT INTO students (
-        id, name, roll_no, email, overall_pct, auth_user_id, full_name, roll_number, department, branch, academic_year, semester, section, created_at
-    ) VALUES (?, ?, ?, ?, 100, ?, ?, ?, ?, 'CSE', '3rd Year', '5', 'A', ?)
-    """, (user_id, name.strip(), roll_no, email_clean, user_id, name.strip(), roll_no, department, now_iso))
+        id, name, roll_no, email, overall_pct, auth_user_id, full_name, roll_number, department, branch, academic_year, semester, section, curriculum_version, created_at
+    ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 'CSE', '3rd Year', '5', 'A', ?, ?)
+    """, (user_id, name.strip(), roll_no, email_clean, user_id, name.strip(), roll_no, department, curriculum_data.CURRICULUM_VERSION, now_iso))
     cur.execute("INSERT INTO student_enrollments (id, student_id, academic_class_id, section, created_at) VALUES (?, ?, ?, 'A', ?)",
                 (f"enr_{uuid.uuid4().hex[:8]}", user_id, cid, now_iso))
     conn.commit()
     conn.close()
+    sync_student_curriculum_subjects(user_id)
     return True, {"id": user_id, "name": name.strip(), "email": email_clean, "role": "student", "department": department, "roll_no": roll_no}, "Account created successfully!"
 
 
@@ -1901,6 +2658,10 @@ def authenticate_user(email: str, password: str) -> tuple:
     user_data.pop("password_hash", None)
 
     if user_data.get("role") == "student":
+        conn.close()
+        sync_student_curriculum_subjects(user_data["id"])
+        conn = get_db_connection()
+        cur = conn.cursor()
         cur.execute("""
         SELECT s.*, se.academic_class_id
         FROM students s
@@ -1918,6 +2679,8 @@ def authenticate_user(email: str, password: str) -> tuple:
             user_data["section"] = sd.get("section", "A")
             user_data["academic_class_id"] = sd.get("academic_class_id")
             user_data["phone"] = sd.get("phone", "")
+            user_data["curriculum_version"] = sd.get("curriculum_version") or curriculum_data.CURRICULUM_VERSION
+            user_data["selected_minor_stream"] = sd.get("selected_minor_stream")
         cur.execute("SELECT consent_status FROM face_profiles WHERE student_id = ? AND consent_status = 'granted'", (user_data["id"],))
         user_data["face_enrolled"] = cur.fetchone() is not None
 
@@ -2943,10 +3706,10 @@ def resolve_manual_verification_request(request_id: str, approved: bool, faculty
         return False
 
     # Enforce eligibility even on manual review resolution: never add unauthorized students!
-    cur.execute("SELECT academic_class_id, section FROM sessions WHERE id = ?", (req["session_id"],))
+    cur.execute("SELECT academic_class_id, section, subject_id FROM sessions WHERE id = ?", (req["session_id"],))
     srow = cur.fetchone()
     if approved and srow and srow["academic_class_id"]:
-        eligible_ids = {s["id"] for s in get_eligible_students_for_assignment(srow["academic_class_id"], srow["section"])}
+        eligible_ids = {s["id"] for s in get_eligible_students_for_assignment(srow["academic_class_id"], srow["section"], srow["subject_id"])}
         if req["student_id"] not in eligible_ids:
             cur.execute("UPDATE manual_verification_requests SET status = 'rejected', resolved_by = ?, resolved_at = ? WHERE id = ?",
                         (faculty_name, datetime.now(timezone.utc).isoformat(), request_id))

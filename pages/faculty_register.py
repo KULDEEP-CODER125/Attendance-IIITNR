@@ -126,7 +126,7 @@ if step == 1:
             </div>
         </div>
         """)
-        if st.button("← Back to Login Portal", use_container_width=True):
+        if st.button("← Back to Login Portal", type="secondary", use_container_width=True):
             st.switch_page("app.py")
 
 # =========================================================================
@@ -167,7 +167,7 @@ elif step == 2:
                 st.markdown(f"**Assignment #{idx + 1}**")
             with c_rem:
                 if len(rows) > 1:
-                    if st.button("🗑️ Remove", key=f"rem_assign_{rid}", use_container_width=True):
+                    if st.button("🗑️ Remove", type="secondary", key=f"rem_assign_{rid}", use_container_width=True):
                         st.session_state["fac_assign_rows"] = [r for r in rows if r["row_id"] != rid]
                         st.rerun()
 
@@ -181,7 +181,7 @@ elif step == 2:
             with c2:
                 br = st.selectbox(
                     "Branch *",
-                    backend.BRANCHES,
+                    backend.get_active_branch_codes(),
                     key=f"br_{rid}",
                 )
 
@@ -219,9 +219,12 @@ elif step == 2:
 
             with c5:
                 with st.spinner("Loading subjects..."):
-                    avail_subjects = backend.get_subjects_for_class(yr, br, sem)
+                    avail_subjects = backend.get_subjects_for_class(yr, br, sem, include_minor_courses=True)
                 if avail_subjects:
-                    sub_map = {f"{s['subject_code']} — {s['subject_name']}": s for s in avail_subjects}
+                    sub_map = {
+                        f"{s.get('subject_code') or 'TBD'} — {s['subject_name']}" + (f" [Minor: {s['minor_stream']}]" if s.get("minor_stream") else ""): s
+                        for s in avail_subjects
+                    }
                     chosen_sub_label = st.selectbox(
                         "Subject *",
                         list(sub_map.keys()),
@@ -240,7 +243,7 @@ elif step == 2:
                 "section": sec_norm,  # None -> NULL in database
                 "subject_id": chosen_sub["id"] if chosen_sub else "",
                 "subject_name": chosen_sub["subject_name"] if chosen_sub else "(None)",
-                "subject_code": chosen_sub["subject_code"] if chosen_sub else "-",
+                "subject_code": (chosen_sub.get("subject_code") or "TBD") if chosen_sub else "-",
             })
 
     # Prominent Add Another Subject button
@@ -252,7 +255,7 @@ elif step == 2:
             st.session_state["fac_next_row_id"] = nid + 1
             st.rerun()
     with c_back:
-        if st.button("← Edit Personal Details", use_container_width=True):
+        if st.button("← Edit Personal Details", type="secondary", use_container_width=True):
             st.session_state["fac_reg_step"] = 1
             st.rerun()
 

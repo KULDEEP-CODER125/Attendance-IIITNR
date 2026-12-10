@@ -99,6 +99,7 @@ class AttendEaseEndToEndTests(unittest.TestCase):
             section="A",
             password="Password123",
             confirm_password="Password123",
+            selected_subject_ids=["sub_cs301"],
         )
         self.assertTrue(ok, f"Scenario 1 failed: {msg}")
         student_id = stu_user["id"]
@@ -127,6 +128,7 @@ class AttendEaseEndToEndTests(unittest.TestCase):
             section="A",
             password="Password123",
             confirm_password="Password123",
+            selected_subject_ids=["sub_cs301"],
         )
         self.assertFalse(dup_ok)
         self.assertIn("unique", dup_msg.lower())

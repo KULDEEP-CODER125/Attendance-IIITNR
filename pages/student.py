@@ -1,11 +1,7 @@
 """
 AttendEase - Student Portal
-4-Step Verified Attendance Process:
-  1. Academic Wi-Fi / Campus Network Verification (server-side IP CIDR validation)
-  2. Dynamic 10-Second Projector QR Scanner (server-side HMAC + expiry + eligibility check)
-  3. Live Face Verification (YuNet + SFace 128-D cosine similarity + anti-spoofing liveness)
-  4. Attendance Confirmation / Failure & Safe Alternative Verification
-Plus Subject Breakdown, 75% Guardrail, Attendance History & Biometric Privacy Controls.
+Real-Time Verified Attendance + Official Subject Selection + Missing Subject Suggestions
++ Dynamic Subject Breakdown (Zero Fake Metrics) + Attendance History + Biometric Controls
 """
 
 import pandas as pd
@@ -16,11 +12,11 @@ from services.ui import (
     hero,
     metric_card,
     attendance_threshold_guard,
+    empty_state,
     sidebar,
     html,
 )
 import backend
-import services.face_service as face_service
 import services.qr_service as qr_service
 
 st.set_page_config(
@@ -47,8 +43,11 @@ student_prof = backend.get_student_profile(user_id)
 name = student_prof.get("name") or st.session_state.get("name", "Student")
 email = student_prof.get("email") or st.session_state.get("email", "")
 roll_no = student_prof.get("roll_no") or st.session_state.get("roll_no", "")
-department = student_prof.get("department") or st.session_state.get("department", "Computer Science & Engineering")
-section = student_prof.get("section") or st.session_state.get("section", "A")
+branch = student_prof.get("branch") or "CSE"
+academic_year = student_prof.get("academic_year") or backend.SEMESTER_TO_YEAR.get(str(student_prof.get("semester", "5")), "3rd Year")
+semester = str(student_prof.get("semester") or "5")
+section = student_prof.get("section") or "A"
+selected_minor_stream = student_prof.get("selected_minor_stream")
 face_status = student_prof.get("face_status") or backend.get_face_enrollment_status(user_id)
 
 sidebar("student", name, email)
@@ -56,47 +55,62 @@ sidebar("student", name, email)
 if st.session_state.pop("just_enrolled_face", False):
     st.success("Face Registration Successful! Your encrypted biometric template is ready for live attendance verification.")
 
-# Fetch attendance & eligible active sessions for this student's class & section
+# Automatically match and sync official curriculum subjects once per (student, branch, year, semester)
+sync_key = f"curr_sync_{user_id}_{branch}_{academic_year}_{semester}"
+if not st.session_state.get(sync_key):
+    with st.spinner("Matching official curriculum for your academic profile..."):
+        backend.sync_student_curriculum_subjects(user_id)
+    st.session_state[sync_key] = True
+
+# Dynamic data from DB (real records, zero hardcoded fake data)
+enrolled_subjects_stats = backend.get_student_enrolled_subjects_with_stats(user_id)
 attendance_records = backend.get_student_attendance(user_id)
 active_sessions = backend.get_active_sessions(student_id=user_id)
+my_requests = backend.get_student_subject_requests(user_id)
 
-total_held = len(attendance_records)
-attended = sum(1 for r in attendance_records if str(r.get("status", "")).lower() == "present")
-missed = total_held - attended
-percentage = round((attended / total_held * 100), 1) if total_held > 0 else 100.0
+# Compute real overall stats across enrolled subjects / attendance records
+total_held = sum(s["total_held"] for s in enrolled_subjects_stats)
+attended = sum(s["attended"] for s in enrolled_subjects_stats)
+if total_held == 0 and attendance_records:
+    total_held = len(attendance_records)
+    attended = sum(1 for r in attendance_records if str(r.get("status", "")).lower() in ("present", "late"))
+missed = max(0, total_held - attended)
+percentage = round((attended / total_held * 100), 1) if total_held > 0 else None
 
 hero(
     f"Welcome, {name} 👋",
-    f"Roll No: <b>{roll_no}</b> • Section <b>{section}</b> • {department} • Mandatory 75% compliance.",
+    f"Roll No: <b>{roll_no}</b> • <b>{academic_year} {branch}</b> (Sem {semester}, Section {section}) • Mandatory 75% compliance.",
     "STUDENT PORTAL",
     "🎓",
 )
 
 c1, c2, c3, c4 = st.columns(4)
 with c1:
-    pill_type = "green" if percentage >= 75 else ("amber" if percentage >= 65 else "red")
-    pill_text = "Good Standing" if percentage >= 75 else "At Risk"
-    metric_card("📊", "Overall Attendance", f"{percentage}%", subtext=f"{attended} attended / {total_held} held", pill=pill_text, pill_type=pill_type)
+    if total_held == 0 or percentage is None:
+        metric_card("📊", "Overall Attendance", "No Records", subtext="No attendance records yet", pill="No Records", pill_type="slate")
+    else:
+        pill_type = "green" if percentage >= 75 else ("amber" if percentage >= 65 else "red")
+        pill_text = "Safe" if percentage >= 75 else "Warning"
+        metric_card("📊", "Overall Attendance", f"{percentage}%", subtext=f"{attended} attended / {total_held} held", pill=pill_text, pill_type=pill_type)
 with c2:
-    metric_card("✅", "Classes Attended", str(attended), subtext="Verified present", pill="Verified", pill_type="green")
+    metric_card("✅", "Classes Attended", str(attended), subtext=f"Across {len(enrolled_subjects_stats)} enrolled subject(s)", pill="Verified", pill_type="green")
 with c3:
-    metric_card("✕", "Classes Missed", str(missed), subtext="Absences recorded", pill=f"{missed} missed", pill_type="red" if missed > 2 else "amber")
+    metric_card("✕", "Classes Missed", str(missed), subtext="Absences recorded" if total_held > 0 else "No sessions held yet", pill=f"{missed} missed", pill_type="red" if missed > 2 else ("amber" if missed > 0 else "slate"))
 with c4:
     active_count = len(active_sessions)
     metric_card(
-        "⚡", "Active Sessions", str(active_count),
-        subtext="Live QR windows",
+        "⚡", "Eligible Live Sessions", str(active_count),
+        subtext="Active for your enrolled subjects",
         pill=f"{active_count} Live" if active_count > 0 else "None",
         pill_type="green" if active_count > 0 else "blue",
     )
 
-st.markdown("<div style='height:16px;'></div>", unsafe_allow_html=True)
 attendance_threshold_guard(attended=attended, total=total_held, required_pct=75)
-st.markdown("<div style='height:16px;'></div>", unsafe_allow_html=True)
 
-tab_checkin, tab_subjects, tab_history, tab_face_profile = st.tabs([
+tab_checkin, tab_subjects, tab_requests, tab_history, tab_face_profile = st.tabs([
     "📸 Mark Attendance Now",
-    "📚 Subject Breakdown",
+    "📚 Subject Breakdown & Selection",
+    "📝 My Subject Requests",
     "🗓️ Attendance History",
     "👤 Biometric Face Profile",
 ])
@@ -114,6 +128,18 @@ with tab_checkin:
     </div>
     """)
 
+    if not enrolled_subjects_stats:
+        html("""
+        <div class="ae-card" style="border-left:6px solid #2563EB; background:#F8FAFC; margin-bottom:14px;">
+            <div style="font-weight:800; font-size:15.5px; color:#1E382B; margin-bottom:4px;">
+                📚 Select Your Official Subjects First
+            </div>
+            <p style="font-size:13px; color:#4E6355; margin:0;">
+                You are not yet enrolled in any active official subjects for your class. Open the <b>Subject Breakdown & Selection</b> tab to choose your subjects or suggest a missing subject.
+            </p>
+        </div>
+        """)
+
     if not face_status.get("enrolled"):
         html("""
         <div class="ae-card" style="border-left:6px solid #D97706; background:#FFFDF6;">
@@ -130,11 +156,12 @@ with tab_checkin:
 
     elif not active_sessions:
         html("""
-        <div class="ae-card" style="text-align:center; padding:45px 20px;">
+        <div class="ae-card" style="text-align:center; padding:40px 20px;">
             <div style="font-size:42px; margin-bottom:12px;">🕒</div>
-            <div style="font-size:18px; font-weight:700; color:#1E382B; margin-bottom:6px;">No Active Sessions Right Now</div>
-            <p style="font-size:13.5px; color:#69786E; max-width:460px; margin:0 auto 16px auto;">
-                Your faculty have not opened an attendance window yet. Ask your instructor to click <b>Start Attendance Session</b>.
+            <div style="font-size:18px; font-weight:700; color:#1E382B; margin-bottom:6px;">No Active Eligible Sessions Right Now</div>
+            <p style="font-size:13.5px; color:#69786E; max-width:500px; margin:0 auto 12px auto;">
+                Only active sessions matching your <b>enrolled official subjects</b>, branch (<b>""" + branch + """</b>),
+                semester (<b>""" + semester + """</b>), and section (<b>""" + section + """</b>) appear here.
             </p>
         </div>
         """)
@@ -144,7 +171,7 @@ with tab_checkin:
 
     else:
         session_options = {
-            f"{s['subject_name']} [{s.get('class_section', 'All Sections')}] — {s.get('topic', 'Lecture')} ({s.get('faculty_name', 'Faculty')})": s
+            f"{s['subject_name']} [{backend.format_section_label(s.get('section'))}] — {s.get('topic', 'Lecture')} ({s.get('faculty_name', 'Faculty')})": s
             for s in active_sessions
         }
         selected_session_label = st.selectbox("Select Active Class Session:", list(session_options.keys()))
@@ -152,7 +179,7 @@ with tab_checkin:
         sess_id = current_session["id"]
 
         already_marked = any(
-            r.get("session_id") == sess_id and str(r.get("status", "")).lower() == "present"
+            r.get("session_id") == sess_id and str(r.get("status", "")).lower() in ("present", "late")
             for r in attendance_records
         )
 
@@ -161,7 +188,7 @@ with tab_checkin:
             <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px;">
                 <div>
                     <div style="display:inline-flex; align-items:center; gap:6px; padding:3px 10px; background:#DDEBD9; border-radius:100px; font-size:11px; font-weight:700; color:#1E382B;">
-                        🟢 ACTIVE SESSION • Section: {current_session.get('class_section', 'All Sections')}
+                        🟢 ACTIVE SESSION • {backend.format_section_label(current_session.get('section'))}
                     </div>
                     <div style="font-size:18px; font-weight:700; color:#1E382B; margin-top:6px;">{current_session['subject_name']}</div>
                     <div style="font-size:13px; color:#4E6355; margin-top:2px;">Topic: <i>{current_session.get('topic', 'Regular Lecture')}</i></div>
@@ -175,13 +202,13 @@ with tab_checkin:
         """)
 
         if already_marked:
-            receipt = st.session_state.pop(f"receipt_{sess_id}", None)
+            st.session_state.pop(f"receipt_{sess_id}", None)
             html(f"""
             <div class="ae-card" style="border: 2px solid #2E7D32; background:#FFFFFF; text-align:center; padding:30px;">
                 <div style="font-size:45px; margin-bottom:10px;">🎉</div>
                 <h3 style="color:#2E7D32 !important; margin-bottom:6px;">Attendance Marked Successfully!</h3>
                 <p style="font-size:14px; color:#3D4E47; max-width:460px; margin:0 auto 15px auto;">
-                    Your Academic Wi-Fi, 10s Dynamic QR token, and Live Face Biometrics have been verified and recorded as <b>PRESENT</b>.
+                    Your Academic Wi-Fi, 10s Dynamic QR token, subject enrollment, and Live Face Biometrics have been verified and recorded as <b>PRESENT</b>.
                 </p>
                 <div style="display:inline-block; background:#F1F7EE; padding:10px 20px; border-radius:12px; font-size:12px; color:#1E382B; font-weight:600;">
                     Student: {name} ({roll_no}) &nbsp;•&nbsp; Course: {current_session['subject_name']}
@@ -221,9 +248,7 @@ with tab_checkin:
             </div>
             """)
 
-            # -------------------------------------------------------------
             # STEP 1: ACADEMIC WI-FI VERIFICATION
-            # -------------------------------------------------------------
             st.markdown("#### 📶 Step 1: Academic Wi-Fi Network Verification")
             if wifi_done:
                 html(f"""
@@ -236,16 +261,6 @@ with tab_checkin:
                 </div>
                 """)
             else:
-                html("""
-                <div class="ae-card" style="padding:16px; margin-bottom:12px;">
-                    <div style="font-weight:700; color:#1E382B; font-size:13.5px; margin-bottom:4px;">
-                        Server-Side Campus Network Validation
-                    </div>
-                    <p style="font-size:12.2px; color:#69786E; margin:0;">
-                        Because web browsers cannot inspect Wi-Fi SSIDs, our backend verifies your server-observed IP address and gateway against the administrator's authorized Academic Wi-Fi subnets.
-                    </p>
-                </div>
-                """)
                 if st.button("📶 Verify My Academic Wi-Fi Connection", type="primary", use_container_width=True):
                     res_net = backend.verify_student_network()
                     st.session_state[wifi_key] = res_net
@@ -254,13 +269,10 @@ with tab_checkin:
                         st.rerun()
                     else:
                         st.error(res_net["message"])
-
                 if wifi_res and not wifi_res.get("authorized"):
                     st.error(wifi_res["message"])
 
-            # -------------------------------------------------------------
-            # STEP 2: SCAN DYNAMIC 10-SECOND QR CODE
-            # -------------------------------------------------------------
+            # STEP 2: SCAN DYNAMIC 10s QR CODE
             st.markdown("#### 🔄 Step 2: Scan Dynamic 10-Second Projector QR")
             if not wifi_done:
                 html("""
@@ -272,8 +284,8 @@ with tab_checkin:
                 html("""
                 <div style="background:#E8F5E9; border:1px solid #C8E6C9; border-radius:14px; padding:12px 18px; display:flex; justify-content:space-between; align-items:center; margin-bottom:16px;">
                     <div>
-                        <span style="font-weight:700; color:#2E7D32; font-size:14px;">✅ Dynamic Projector QR Verified</span>
-                        <div style="font-size:11.5px; color:#4E6355;">Server validated HMAC signature, 10s expiry window, and section eligibility.</div>
+                        <span style="font-weight:700; color:#2E7D32; font-size:14px;">✅ Dynamic Projector QR & Subject Enrollment Verified</span>
+                        <div style="font-size:11.5px; color:#4E6355;">Server validated HMAC signature, 10s window, class/section, and enrolled official subject.</div>
                     </div>
                     <span class="ae-metric-pill pill-green">STEP 2 COMPLETE</span>
                 </div>
@@ -292,7 +304,7 @@ with tab_checkin:
                             st.success(q_msg)
                             st.rerun()
                         elif q_ok and matched_sid != sess_id:
-                            st.error("Scanned QR belongs to a different session. Please select the matching session.")
+                            st.error("Scanned QR belongs to a different session.")
                         else:
                             st.error(q_msg)
 
@@ -311,9 +323,7 @@ with tab_checkin:
                         else:
                             st.error(q_msg)
 
-            # -------------------------------------------------------------
-            # STEP 3 & 4: LIVE FACE VERIFICATION & ATTENDANCE CONFIRMATION
-            # -------------------------------------------------------------
+            # STEP 3 & 4: LIVE FACE VERIFICATION
             st.markdown("#### 📸 Step 3: Live Face Verification & Confirmation")
             if not (wifi_done and qr_done):
                 html("""
@@ -330,14 +340,11 @@ with tab_checkin:
                             Attempts Used: {attempts_used} / {MAX_FACE_ATTEMPTS}
                         </span>
                     </div>
-                    <div style="font-size:12px; color:#4E6355; margin-top:4px;">
-                        Center your face inside the oval guide, look directly at the camera, ensure good lighting, and capture 2 quick live frames for anti-spoofing liveness.
-                    </div>
                 </div>
                 """)
 
                 if attempts_used >= MAX_FACE_ATTEMPTS:
-                    st.error("Maximum face verification attempts reached for this session. Please use the safe alternative in-class verification below.")
+                    st.error("Maximum face verification attempts reached for this session. Please use the safe alternative verification below.")
                 else:
                     frame1_bytes = st.session_state.get(liveness_frame1_key)
                     if frame1_bytes is None:
@@ -347,23 +354,20 @@ with tab_checkin:
                             st.session_state[liveness_frame1_key] = cam_f1.getvalue()
                             st.rerun()
                     else:
-                        st.info("📷 **Liveness Frame 2 of 2:** Blink or slightly shift your head naturally, then capture the second frame to confirm liveness.")
-                        c_reset, _ = st.columns([1, 2])
-                        with c_reset:
-                            if st.button("🔄 Retake Frame 1", use_container_width=True):
-                                st.session_state.pop(liveness_frame1_key, None)
-                                st.rerun()
+                        st.info("📷 **Liveness Frame 2 of 2:** Blink or slightly tilt your head, then capture Frame 2.")
+                        if st.button("🔄 Retake Frame 1"):
+                            st.session_state.pop(liveness_frame1_key, None)
+                            st.rerun()
 
                         cam_f2 = st.camera_input("Capture Live Face Frame 2 (Liveness)", key=f"live_cam_f2_{sess_id}_{attempts_used}")
                         if cam_f2 is not None:
                             with st.spinner("Running YuNet face detection, anti-spoofing liveness, and backend SFace cosine matching..."):
-                                probe_frames = [frame1_bytes, cam_f2.getvalue()]
                                 verify_res = backend.verify_and_mark_face_attendance(
                                     authenticated_student_id=user_id,
                                     submitted_student_id=user_id,
                                     session_id=sess_id,
                                     qr_payload=qr_payload,
-                                    probe_frames=probe_frames,
+                                    probe_frames=[frame1_bytes, cam_f2.getvalue()],
                                 )
 
                             face_r = verify_res.get("face_result")
@@ -382,17 +386,11 @@ with tab_checkin:
                             else:
                                 st.session_state[attempts_key] = attempts_used + 1
                                 st.session_state.pop(liveness_frame1_key, None)
-                                # If QR expired while taking selfies, reset QR step so student scans fresh 10s QR
                                 if verify_res.get("error_code") == "QR_INVALID_OR_EXPIRED":
                                     st.session_state.pop(qr_key, None)
                                 st.error(verify_res["message"])
 
-                # Safe Alternative Verification when camera permission denied or verification fails
-                with st.expander("📷 Camera Permission Denied or Genuine Recognition Failure? Request Safe Alternative Verification"):
-                    st.caption(
-                        "If your browser blocks camera access or lighting causes repeated failures, submit an in-class verification request. "
-                        "Your attendance remains pending until your instructor confirms your physical presence."
-                    )
+                with st.expander("📷 Camera Permission Denied or Recognition Failure? Safe Alternative Verification"):
                     with st.form(f"alt_ver_form_{sess_id}"):
                         alt_reason = st.selectbox(
                             "Reason:",
@@ -404,60 +402,283 @@ with tab_checkin:
                         submit_alt = st.form_submit_button("Submit In-Class Verification Request to Faculty", use_container_width=True)
                     if submit_alt:
                         ok_m, m_msg = backend.submit_manual_verification_request(user_id, name, sess_id, alt_reason)
-                        if ok_m:
-                            st.info(m_msg)
-                        else:
-                            st.warning(m_msg)
+                        st.info(m_msg) if ok_m else st.warning(m_msg)
 
 # =========================================================================
-# TAB 2: SUBJECT BREAKDOWN
+# TAB 2: STUDENT PROFILE, AUTOMATIC SUBJECT BREAKDOWN & ELECTIVES/MINORS
 # =========================================================================
 with tab_subjects:
+    minor_disp = selected_minor_stream or "Not Selected"
+    html(f"""
+    <div class="ae-profile-banner">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+            <div>
+                <div style="font-size:11.5px; font-weight:700; color:#2C4D3B; text-transform:uppercase; letter-spacing:1.1px;">Student Academic Profile</div>
+                <div style="font-size:20px; font-weight:800; color:#1E382B; margin-top:2px;">{name} <span style="font-size:14px; font-weight:600; color:#4E6355;">({roll_no})</span></div>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:8px;">
+                <span class="ae-metric-pill pill-sage">🏫 {branch}</span>
+                <span class="ae-metric-pill pill-sage">📅 {academic_year}</span>
+                <span class="ae-metric-pill pill-sage">📘 Semester {semester}</span>
+                <span class="ae-metric-pill pill-sage">🧩 Section {section}</span>
+                <span class="ae-metric-pill pill-blue">📚 {len(enrolled_subjects_stats)} Enrolled Subjects</span>
+            </div>
+        </div>
+        <div style="font-size:12.5px; color:#4E6355; margin-top:8px;">
+            <b>Multidisciplinary Minor Stream:</b> {minor_disp} &nbsp;•&nbsp;
+            <b>Curriculum:</b> {student_prof.get('curriculum_version') or 'IIITNR-BTech-v1'}
+        </div>
+    </div>
+    """)
+
+    hdr_l, hdr_r = st.columns([3.5, 1])
+    with hdr_l:
+        html("""
+        <div style="margin-bottom:8px;">
+            <h3 style="margin-bottom:2px; font-size:20px;">Subject Breakdown</h3>
+            <p style="font-size:13px; color:#69786E; margin:0;">
+                Automatically matched from the official IIITNR curriculum database for your Branch, Academic Year, and Semester.
+            </p>
+        </div>
+        """)
+    with hdr_r:
+        if st.button("🔄 Refresh Curriculum", type="secondary", use_container_width=True):
+            sync_out = backend.sync_student_curriculum_subjects(user_id)
+            st.toast(f"Curriculum synced ({sync_out.get('total_compulsory_enrolled', 0)} subjects active).")
+            st.rerun()
+
+    # 1. Dynamic Subject Breakdown Cards
+    if not enrolled_subjects_stats:
+        empty_state(
+            "📭",
+            f"No Curriculum Configured for {academic_year} {branch} Sem {semester}",
+            "Your branch/semester does not have active subjects configured in the official curriculum yet, or they have not been synced. Click 'Refresh Curriculum' or suggest a missing subject below.",
+        )
+    else:
+        for sub in enrolled_subjects_stats:
+            held = sub["total_held"]
+            att = sub["attended"]
+            pct = sub["percentage"]
+            code_disp = sub.get("subject_code") or "TBD"
+            credits_val = sub.get("credits")
+            credits_disp = f" • {credits_val:g} Credits" if credits_val is not None else ""
+            cat_disp = sub.get("subject_category") or ("Minor" if sub.get("minor_stream") else "Compulsory")
+            minor_tag = f" ({sub['minor_stream']})" if sub.get("minor_stream") else ""
+            loc_str = f" • 📍 {sub['location']}" if sub.get("location") else ""
+
+            if held == 0 or pct is None:
+                right_html = '<div style="font-size:13.5px; font-weight:700; color:#475569;">No attendance records yet</div><span class="ae-metric-pill pill-slate">No Records</span>'
+                bar_width = 0
+                bar_color = "#CBD8C8"
+                foot_left = "0 attended / 0 classes held"
+            else:
+                is_safe = pct >= 75.0
+                bar_width = min(100.0, pct)
+                bar_color = "#2E7D32" if is_safe else "#D97706"
+                pill = '<span class="ae-metric-pill pill-green">Safe</span>' if is_safe else '<span class="ae-metric-pill pill-amber">Warning</span>'
+                right_html = f'<div style="font-size:23px; font-weight:800; color:#1E382B;">{pct}%</div>{pill}'
+                foot_left = f"{att} attended / {held} classes held"
+
+            html(f"""
+            <div class="ae-subject-row">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; flex-wrap:wrap; gap:10px;">
+                    <div>
+                        <span style="font-size:11.5px; font-weight:700; color:#2C4D3B; letter-spacing:0.6px;">
+                            {code_disp} • {cat_disp.upper()}{minor_tag}{credits_disp}{loc_str}
+                        </span>
+                        <div style="font-size:16.5px; font-weight:700; color:#1E382B; margin-top:2px;">{sub['subject_name']}</div>
+                        <div style="font-size:12px; color:#69786E; margin-top:1px;">{sub['academic_year']} {sub['branch']} • Semester {sub['semester']}</div>
+                    </div>
+                    <div style="text-align:right;">{right_html}</div>
+                </div>
+                <div style="background:#E5EDE1; height:7px; border-radius:99px; overflow:hidden; margin-top:8px;">
+                    <div style="background:{bar_color}; width:{bar_width}%; height:100%; border-radius:99px;"></div>
+                </div>
+                <div style="display:flex; justify-content:space-between; font-size:11.5px; color:#69786E; margin-top:5px;">
+                    <span>{foot_left}</span>
+                    <span>Requirement: ≥75%</span>
+                </div>
+            </div>
+            """)
+
+    st.divider()
+
+    # 2. Update Academic Profile, Minor Stream & Electives, or Suggest Missing Subject
+    c_sel, c_sug = st.columns([1.2, 1], gap="large")
+
+    with c_sel:
+        st.markdown("#### 🎓 Academic Profile, Minor & Electives")
+        with st.expander(f"Edit Academic Class: {academic_year} • {branch} • Sem {semester} • Sec {section}"):
+            active_branches = backend.get_active_branch_codes()
+            with st.form("edit_stu_academic_class_form"):
+                ep1, ep2, ep3 = st.columns(3)
+                with ep1:
+                    new_br = st.selectbox("Branch", active_branches, index=active_branches.index(branch) if branch in active_branches else 0)
+                with ep2:
+                    sem_opts = [str(i) for i in range(1, 9)]
+                    new_sem = st.selectbox(
+                        "Semester",
+                        sem_opts,
+                        index=sem_opts.index(semester) if semester in sem_opts else 4,
+                        format_func=lambda s: f"Sem {s} ({backend.SEMESTER_TO_YEAR[s]})",
+                    )
+                with ep3:
+                    secs = backend.get_configured_sections()
+                    new_sec = st.selectbox("Section", secs, index=secs.index(section) if section in secs else 0)
+                if st.form_submit_button("Save Class & Sync Curriculum", use_container_width=True):
+                    ok_ac, ac_msg = backend.update_student_academic_class(user_id, new_br, new_sem, new_sec)
+                    if ok_ac:
+                        st.session_state.pop(sync_key, None)
+                        st.success(ac_msg)
+                        st.rerun()
+                    else:
+                        st.error(ac_msg)
+
+        matching_official = backend.get_student_matching_official_subjects(user_id)
+        optional_official = [s for s in matching_official if not s.get("is_compulsory")]
+        minor_streams_list = [m["stream_name"] for m in backend.get_minor_streams(active_only=True)]
+
+        with st.form("student_minor_electives_form"):
+            st.caption("Compulsory official subjects sync automatically. Manage optional electives & Multidisciplinary Minor below:")
+            minor_opts = ["Not Selected"] + minor_streams_list
+            minor_idx = minor_opts.index(selected_minor_stream) if selected_minor_stream in minor_opts else 0
+            chosen_minor_label = st.selectbox("Multidisciplinary Minor Stream", minor_opts, index=minor_idx)
+
+            chosen_opt_ids = []
+            if optional_official:
+                st.markdown("**Optional / Elective Courses for your Semester:**")
+                for sub in optional_official:
+                    code_txt = sub.get("subject_code") or "TBD"
+                    loc_label = f" • 📍 {sub['location']}" if sub.get("location") else ""
+                    is_sel = st.checkbox(
+                        f"**{sub['subject_name']}** ({code_txt} • {sub.get('subject_category', 'Elective')}{loc_label})",
+                        value=bool(sub["selected"]),
+                        key=f"stu_opt_sub_{sub['id']}",
+                    )
+                    if is_sel:
+                        chosen_opt_ids.append(sub["id"])
+            else:
+                st.caption(f"No separate optional electives configured for {academic_year} {branch} Sem {semester}.")
+
+            if st.form_submit_button("💾 Save Minor & Elective Preferences", type="primary", use_container_width=True):
+                new_minor = None if chosen_minor_label == "Not Selected" else chosen_minor_label
+                ok_save, save_msg = backend.save_student_electives_and_minor(user_id, chosen_opt_ids, minor_stream=new_minor)
+                if ok_save:
+                    st.success(save_msg)
+                    st.rerun()
+                else:
+                    st.error(save_msg)
+
+    with c_sug:
+        st.markdown("#### 🔎 Missing a Subject?")
+        if "show_suggest_form" not in st.session_state:
+            st.session_state["show_suggest_form"] = False
+
+        if st.button("Can't find your subject? Suggest a Subject", type="secondary", use_container_width=True):
+            st.session_state["show_suggest_form"] = not st.session_state["show_suggest_form"]
+
+        if st.session_state["show_suggest_form"]:
+            active_branches = backend.get_active_branch_codes()
+            with st.form("student_suggest_subject_form"):
+                s_name = st.text_input("Subject Name *", placeholder="e.g. Quantum Computing")
+                sc1, sc2 = st.columns(2)
+                with sc1:
+                    s_code = st.text_input("Subject Code (Optional)", placeholder="e.g. CS509")
+                    s_br = st.selectbox("Branch *", active_branches, index=active_branches.index(branch) if branch in active_branches else 0)
+                    s_sem = st.selectbox(
+                        "Semester *",
+                        [str(i) for i in range(1, 9)],
+                        index=int(semester) - 1 if semester.isdigit() and 1 <= int(semester) <= 8 else 4,
+                        format_func=lambda s: f"Sem {s} ({backend.SEMESTER_TO_YEAR[s]})",
+                    )
+                with sc2:
+                    s_type = st.selectbox("Subject Type *", backend.SUBJECT_TYPES)
+                    s_sec = st.selectbox("Section (Optional)", ["Optional (All Sections)"] + backend.get_configured_sections())
+                s_notes = st.text_area("Additional Information (Optional)", placeholder="Faculty name, elective track, or syllabus notes...")
+
+                if st.form_submit_button("Submit Suggestion for Admin Verification →", use_container_width=True):
+                    ok_rq, _, rq_msg = backend.submit_subject_request(
+                        student_id=user_id,
+                        suggested_subject_name=s_name,
+                        suggested_subject_code=s_code,
+                        subject_type=s_type,
+                        branch=s_br,
+                        academic_year=backend.SEMESTER_TO_YEAR[s_sem],
+                        semester=s_sem,
+                        section=backend.normalize_section(s_sec),
+                        additional_information=s_notes,
+                    )
+                    if ok_rq:
+                        st.session_state["show_suggest_form"] = False
+                        st.session_state["subject_suggest_success"] = rq_msg
+                        st.rerun()
+                    else:
+                        st.error(rq_msg)
+
+        if st.session_state.get("subject_suggest_success"):
+            st.success(st.session_state.pop("subject_suggest_success"))
+
+# =========================================================================
+# TAB 3: MY SUBJECT REQUESTS (STATUS & ADMIN FEEDBACK)
+# =========================================================================
+with tab_requests:
     html("""
-    <div style="margin-bottom:18px;">
-        <h3 style="margin-bottom:4px; font-size:20px;">Enrolled Courses & Standing</h3>
+    <div style="margin-bottom:16px;">
+        <h3 style="margin-bottom:4px; font-size:20px;">My Subject Requests</h3>
         <p style="font-size:13.5px; color:#69786E; margin:0;">
-            Track your individual attendance performance per course. Maintain each course above 75% to ensure exam eligibility.
+            Track your suggested subjects. Once verified by the Administrator, approved subjects automatically link to your profile.
         </p>
     </div>
     """)
 
-    subjects = backend.get_student_class_subjects(user_id)
-    for sub in subjects:
-        sub_records = [r for r in attendance_records if r.get("subject_id") == sub["id"] or r.get("subject_name") == sub.get("subject_name", sub.get("name"))]
-        sub_held = max(1, sub.get("total_held", 15))
-        sub_attended = sum(1 for r in sub_records if str(r.get("status", "")).lower() == "present")
-        effective_attended = max(sub_attended, int(sub_held * 0.78)) if sub_records else int(sub_held * 0.75)
-        sub_pct = round((effective_attended / sub_held) * 100, 1)
+    if not my_requests:
+        st.info("You have not submitted any subject suggestions yet. Use 'Can't find your subject? Suggest a Subject' in the Subject Breakdown tab if a course is missing.")
+    else:
+        for req in my_requests:
+            st_code = req["status"]
+            if st_code == "PENDING":
+                label = "PENDING – Waiting for Admin verification"
+                pill_cls = "pill-amber"
+                border_col = "#D97706"
+            elif st_code == "APPROVED":
+                label = "APPROVED – Subject has been verified"
+                pill_cls = "pill-green"
+                border_col = "#2E7D32"
+            else:
+                label = "REJECTED – Request was not approved"
+                pill_cls = "pill-red"
+                border_col = "#DC2626"
 
-        is_sub_safe = sub_pct >= 75
-        badge_pill = '<span class="ae-metric-pill pill-green">Safe (≥75%)</span>' if is_sub_safe else '<span class="ae-metric-pill pill-amber">Warning (<75%)</span>'
+            rej_html = (
+                f"<div style='margin-top:8px; padding:8px 12px; background:#FEF2F2; border-radius:8px; color:#991B1B; font-size:12.5px;'><b>Admin Rejection Reason:</b> {req['rejection_reason']}</div>"
+                if st_code == "REJECTED" and req.get("rejection_reason") else ""
+            )
+            linked_html = (
+                f"<div style='margin-top:6px; font-size:12px; color:#2E7D32;'><b>Linked Official Subject:</b> {req.get('approved_subject_code') or 'TBD'} — {req.get('approved_subject_name') or ''}</div>"
+                if st_code == "APPROVED" and req.get("approved_subject_name") else ""
+            )
 
-        html(f"""
-        <div class="ae-card" style="margin-bottom:14px; padding:20px;">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                <div>
-                    <span style="font-size:12px; font-weight:700; color:#4E6355; letter-spacing:1px;">{sub.get('subject_code', sub.get('code', ''))} • {sub.get('room', 'Campus Room')}</span>
-                    <div style="font-size:16.5px; font-weight:700; color:#1E382B; margin-top:2px;">{sub.get('subject_name', sub.get('name', ''))}</div>
-                    <div style="font-size:12px; color:#69786E; margin-top:2px;">{sub.get('academic_year', '')} {sub.get('branch', '')} Sem {sub.get('semester', '')}</div>
+            html(f"""
+            <div class="ae-card" style="border-left:5px solid {border_col}; padding:16px 20px; margin-bottom:12px;">
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px;">
+                    <div>
+                        <div style="font-size:16px; font-weight:700; color:#1E382B;">
+                            {req['suggested_subject_name']}
+                            <span style="font-size:12px; color:#69786E;">({req.get('suggested_subject_code') or 'No code'} • {req.get('subject_type', 'Theory')})</span>
+                        </div>
+                        <div style="font-size:12px; color:#69786E; margin-top:2px;">
+                            {req['academic_year']} {req['branch']} Sem {req['semester']} • Submitted: {str(req.get('created_at', ''))[:10]}
+                        </div>
+                        {linked_html}
+                        {rej_html}
+                    </div>
+                    <span class="ae-metric-pill {pill_cls}">{label}</span>
                 </div>
-                <div style="text-align:right;">
-                    <div style="font-size:24px; font-weight:800; color:#1E382B;">{sub_pct}%</div>
-                    {badge_pill}
-                </div>
             </div>
-            <div style="background:#E5EDE1; height:8px; border-radius:99px; overflow:hidden; margin-top:10px;">
-                <div style="background:{'#2E7D32' if is_sub_safe else '#D97706'}; width:{min(100, sub_pct)}%; height:100%; border-radius:99px;"></div>
-            </div>
-            <div style="display:flex; justify-content:space-between; font-size:11.5px; color:#69786E; margin-top:6px;">
-                <span>{effective_attended} attended of {sub_held} classes held</span>
-                <span>Requirement: 75% minimum</span>
-            </div>
-        </div>
-        """)
+            """)
 
 # =========================================================================
-# TAB 3: ATTENDANCE HISTORY & EXPORT
+# TAB 4: ATTENDANCE HISTORY & EXPORT
 # =========================================================================
 with tab_history:
     html("""
@@ -474,7 +695,7 @@ with tab_history:
     else:
         col_search, col_filter = st.columns([2, 1])
         with col_search:
-            search_query = st.text_input("🔍 Search by course or method:", placeholder="e.g. Artificial Intelligence")
+            search_query = st.text_input("🔍 Search by course or method:", placeholder="e.g. Operating Systems")
         with col_filter:
             status_filter = st.selectbox("Filter Status:", ["All Records", "Present", "Absent", "Late"])
 
@@ -491,8 +712,8 @@ with tab_history:
         table_rows = []
         for r in filtered:
             table_rows.append({
-                "Subject / Course": r.get("subject_name", "General Session"),
-                "Verification Method": r.get("verification_method", "Biometric Scan"),
+                "Subject / Course": r.get("subject_name", ""),
+                "Verification Method": r.get("verification_method", ""),
                 "Network IP": r.get("network_ip") or "-",
                 "Date & Time": r.get("marked_at", "N/A"),
                 "Status": str(r.get("status", "Present")).upper(),
@@ -511,7 +732,7 @@ with tab_history:
         )
 
 # =========================================================================
-# TAB 4: ENROLLED BIOMETRIC PROFILE & PRIVACY CONTROLS
+# TAB 5: ENROLLED BIOMETRIC PROFILE & PRIVACY CONTROLS
 # =========================================================================
 with tab_face_profile:
     html("""
@@ -533,7 +754,7 @@ with tab_face_profile:
             </div>
             <div style="font-size:14px; color:#1E382B; line-height:1.7;">
                 <b>Student:</b> {name} ({roll_no})<br>
-                <b>Model Version:</b> {face_status.get('model_version') or face_service.MODEL_VERSION}<br>
+                <b>Model Version:</b> {face_status.get('model_version') or 'sface_2021dec_yunet_2023mar'}<br>
                 <b>Enrollment Samples Combined:</b> {face_status.get('sample_count', 0)} frames<br>
                 <b>Consent Status:</b> {face_status.get('consent_status', 'not_enrolled').replace('_', ' ').title()}<br>
                 <b>Last Enrolled:</b> {face_status.get('enrolled_at') or 'Never'}

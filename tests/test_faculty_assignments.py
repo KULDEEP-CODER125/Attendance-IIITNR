@@ -50,7 +50,7 @@ class FacultyAssignmentTests(unittest.TestCase):
         backend.DB_PATH = cls.orig_db_path
         cls.tmp_dir.cleanup()
 
-    def _enroll_student_helper(self, name, roll, email, branch, sem, sec, frames):
+    def _enroll_student_helper(self, name, roll, email, branch, sem, sec, frames, subject_ids=None):
         ok, stu, msg = backend.register_student(
             full_name=name,
             roll_number=roll,
@@ -62,6 +62,7 @@ class FacultyAssignmentTests(unittest.TestCase):
             section=sec,
             password="Password123",
             confirm_password="Password123",
+            selected_subject_ids=subject_ids,
         )
         self.assertTrue(ok, msg)
         res_frames = [face_service.validate_enrollment_frame(f) for f in frames]
@@ -204,12 +205,12 @@ class FacultyAssignmentTests(unittest.TestCase):
         rej_start_ok, _, _, _ = backend.start_assignment_attendance_session(fac2["id"], math_asg["id"])
         self.assertFalse(rej_start_ok)
 
-        # Enroll students across different branches, years, semesters & sections!
-        stu_cse_1y_a = self._enroll_student_helper("Aarav CSE-A", "2026CSE001", "aarav.csea@university.edu", "CSE", "2", "A", self.enroll_frames_a)
-        stu_cse_1y_b = self._enroll_student_helper("Riya CSE-B", "2026CSE002", "riya.cseb@university.edu", "CSE", "2", "B", self.enroll_frames_b)
-        stu_dsai_2y_a = self._enroll_student_helper("Kabir DSAI-A", "2025DS001", "kabir.dsaia@university.edu", "DSAI", "3", "A", self.enroll_frames_a)
-        stu_dsai_2y_b = self._enroll_student_helper("Meera DSAI-B", "2025DS002", "meera.dsaib@university.edu", "DSAI", "3", "B", self.enroll_frames_b)
-        stu_ece_1y_a = self._enroll_student_helper("Zara ECE-A", "2026ECE001", "zara.ecea@university.edu", "ECE", "1", "A", self.enroll_frames_a)
+        # Enroll students across different branches, years, semesters & sections into matching official subjects!
+        stu_cse_1y_a = self._enroll_student_helper("Aarav CSE-A", "2026CSE001", "aarav.csea@university.edu", "CSE", "2", "A", self.enroll_frames_a, [os_sub["id"]])
+        stu_cse_1y_b = self._enroll_student_helper("Riya CSE-B", "2026CSE002", "riya.cseb@university.edu", "CSE", "2", "B", self.enroll_frames_b, [os_sub["id"]])
+        stu_dsai_2y_a = self._enroll_student_helper("Kabir DSAI-A", "2025DS001", "kabir.dsaia@university.edu", "DSAI", "3", "A", self.enroll_frames_a, [dsai_sub["id"]])
+        stu_dsai_2y_b = self._enroll_student_helper("Meera DSAI-B", "2025DS002", "meera.dsaib@university.edu", "DSAI", "3", "B", self.enroll_frames_b, [dsai_sub["id"]])
+        stu_ece_1y_a = self._enroll_student_helper("Zara ECE-A", "2026ECE001", "zara.ecea@university.edu", "ECE", "1", "A", self.enroll_frames_a, [math_sub["id"]])
 
         # ------------------------------------------------------------------
         # Scenario 10: Specific-section assignment (1st Year CSE Sem 2 Section A) loads ONLY Section A

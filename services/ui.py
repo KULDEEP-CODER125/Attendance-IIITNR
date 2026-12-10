@@ -223,63 +223,89 @@ def apply_theme():
         border: 1px solid #BFDBFE;
     }
 
+    .pill-slate {
+        background: #F1F5F9;
+        color: #475569;
+        border: 1px solid #CBD5E1;
+    }
+
+    .pill-sage {
+        background: #EBF2E9;
+        color: #1E382B;
+        border: 1px solid #C8DAC4;
+    }
+
     /* Form and Inputs */
     [data-testid="stForm"] {
         background: #FFFFFF !important;
         border: 1px solid var(--border-soft) !important;
-        border-radius: 22px !important;
-        padding: 30px !important;
-        box-shadow: 0 12px 35px -5px rgba(30, 56, 43, 0.06) !important;
+        border-radius: 20px !important;
+        padding: 24px 26px !important;
+        box-shadow: 0 10px 30px -6px rgba(30, 56, 43, 0.06) !important;
     }
 
-    .stTextInput input, .stSelectbox [data-baseweb="select"] {
+    .stTextInput input, .stSelectbox [data-baseweb="select"], .stTextArea textarea, .stNumberInput input {
         background: #FAFAF7 !important;
         border: 1px solid #DFE6DC !important;
         border-radius: 12px !important;
-        min-height: 46px !important;
+        min-height: 44px !important;
         color: var(--text-primary) !important;
         font-size: 14px !important;
         transition: all 0.2s ease !important;
     }
 
-    .stTextInput input:focus {
+    .stTextInput input:focus, .stTextArea textarea:focus {
         border-color: var(--forest-mid) !important;
         box-shadow: 0 0 0 3px rgba(44, 77, 59, 0.12) !important;
         background: #FFFFFF !important;
     }
 
-    /* Primary Buttons */
+    /* Primary & Secondary Buttons */
     .stButton > button, .stFormSubmitButton > button {
         background: linear-gradient(135deg, #1E382B 0%, #2C4D3B 100%) !important;
         color: #FFFFFF !important;
         border: none !important;
         border-radius: 12px !important;
-        min-height: 48px !important;
+        min-height: 44px !important;
         font-weight: 700 !important;
-        font-size: 14.5px !important;
+        font-size: 14px !important;
         letter-spacing: 0.01em !important;
         box-shadow: 0 6px 18px -3px rgba(30, 56, 43, 0.22) !important;
-        transition: all 0.22s ease !important;
+        transition: all 0.2s ease !important;
+    }
+
+    .stButton > button[kind="secondary"] {
+        background: #FFFFFF !important;
+        color: #1E382B !important;
+        border: 1px solid #C8DAC4 !important;
+        box-shadow: 0 2px 8px -2px rgba(30, 56, 43, 0.08) !important;
     }
 
     .stButton > button:hover, .stFormSubmitButton > button:hover {
         background: linear-gradient(135deg, #264737 0%, #355E48 100%) !important;
-        transform: translateY(-2px) !important;
-        box-shadow: 0 10px 22px -3px rgba(30, 56, 43, 0.32) !important;
+        transform: translateY(-1px) !important;
+        box-shadow: 0 10px 22px -3px rgba(30, 56, 43, 0.28) !important;
+    }
+
+    .stButton > button[kind="secondary"]:hover {
+        background: #EBF2E9 !important;
+        border-color: #2C4D3B !important;
+        box-shadow: 0 4px 12px -2px rgba(30, 56, 43, 0.14) !important;
     }
 
     /* Streamlit Tabs */
     .stTabs [data-baseweb="tab-list"] {
-        gap: 8px !important;
+        gap: 6px !important;
         background-color: var(--sage-soft) !important;
-        padding: 6px !important;
+        padding: 5px !important;
         border-radius: 14px !important;
         border: 1px solid var(--border-soft) !important;
+        flex-wrap: wrap !important;
     }
 
     .stTabs [data-baseweb="tab"] {
         border-radius: 10px !important;
-        padding: 9px 18px !important;
+        padding: 8px 16px !important;
         font-weight: 700 !important;
         font-size: 13.5px !important;
         color: var(--text-muted) !important;
@@ -292,6 +318,63 @@ def apply_theme():
         background-color: #FFFFFF !important;
         color: var(--forest-dark) !important;
         box-shadow: 0 4px 12px rgba(30, 56, 43, 0.08) !important;
+    }
+
+    /* Profile & Subject Breakdown Cards */
+    .ae-profile-banner {
+        background: #FFFFFF;
+        border: 1px solid var(--border-soft);
+        border-left: 5px solid #2C4D3B;
+        border-radius: 18px;
+        padding: 18px 22px;
+        margin-bottom: 16px;
+        box-shadow: 0 6px 20px -5px rgba(30, 56, 43, 0.06);
+    }
+
+    .ae-subject-row {
+        background: #FFFFFF;
+        border: 1px solid var(--border-soft);
+        border-radius: 16px;
+        padding: 16px 20px;
+        margin-bottom: 12px;
+        box-shadow: 0 4px 16px -4px rgba(30, 56, 43, 0.05);
+        transition: border-color 0.2s ease;
+    }
+    .ae-subject-row:hover {
+        border-color: var(--forest-light);
+    }
+
+    .ae-empty-box {
+        background: #FFFFFF;
+        border: 1px dashed #B9CEB4;
+        border-radius: 18px;
+        padding: 28px 22px;
+        text-align: center;
+        margin: 12px 0;
+    }
+
+    /* Mobile & Smaller-Screen Responsiveness */
+    @media (max-width: 768px) {
+        .block-container {
+            padding: 1rem 0.9rem 2rem !important;
+        }
+        .ae-hero {
+            padding: 20px 18px !important;
+            border-radius: 18px !important;
+        }
+        .ae-hero h1 {
+            font-size: 24px !important;
+        }
+        .ae-metric-value {
+            font-size: 24px !important;
+        }
+        [data-testid="stForm"] {
+            padding: 18px 16px !important;
+        }
+        [data-testid="column"] {
+            width: 100% !important;
+            flex: 1 1 100% !important;
+        }
     }
 
     /* Sidebar Styling */
@@ -385,15 +468,40 @@ def metric_card(icon: str, label: str, value: str, subtext: str = "", pill: str 
     """)
 
 
+def empty_state(icon: str, title: str, subtitle: str):
+    """Renders a cohesive empty state card in sage-green and white."""
+    html(f"""
+    <div class="ae-empty-box">
+        <div style="font-size:32px; margin-bottom:8px;">{icon}</div>
+        <div style="font-size:16px; font-weight:700; color:#1E382B; margin-bottom:4px;">{title}</div>
+        <div style="font-size:13.5px; color:#4E5E56; max-width:520px; margin:0 auto;">{subtitle}</div>
+    </div>
+    """)
+
+
 def attendance_threshold_guard(attended: int, total: int, required_pct: int = 75):
     """
     Renders an intelligent attendance safety guardrail.
-    Calculates whether the student is safe, on track, or at risk of debarment (<75%).
+    Calculates whether the student is safe, at risk (<75%), or has no sessions recorded yet.
     """
-    if total == 0:
-        current_pct = 100.0
-    else:
-        current_pct = round((attended / total) * 100, 1)
+    if total <= 0:
+        html("""
+        <div class="ae-card" style="border-left: 6px solid #64748B;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                <div style="display:flex; align-items:center; gap:8px;">
+                    <span style="font-size:22px;">📘</span>
+                    <span style="font-weight:700; font-size:16px; color:#1E382B;">75% Attendance Guardrail</span>
+                </div>
+                <span class="ae-metric-pill pill-slate">No Records</span>
+            </div>
+            <p style="font-size:14px; color:#3D4E47; margin:0; line-height:1.5;">
+                No attendance records yet for your enrolled curriculum subjects. Your live percentage and 75% eligibility standing will appear once faculty run sessions.
+            </p>
+        </div>
+        """)
+        return
+
+    current_pct = round((attended / total) * 100, 1)
 
     is_safe = current_pct >= required_pct
 

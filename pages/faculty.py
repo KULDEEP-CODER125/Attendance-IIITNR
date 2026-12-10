@@ -75,7 +75,7 @@ if approval_status != "APPROVED":
     if all_assignments:
         st.dataframe(pd.DataFrame([
             {
-                "Subject": f"{a['subject_code']} — {a['subject_name']}",
+                "Subject": f"{a.get('subject_code') or 'TBD'} — {a['subject_name']}",
                 "Year": a["academic_year"],
                 "Branch": a["branch"],
                 "Semester": a["semester"],
@@ -246,11 +246,12 @@ with tab_subjects:
         for idx, asg in enumerate(approved_assignments):
             with cols[idx % 2]:
                 sec_badge = asg["section_label"]
+                sub_code_disp = asg.get("subject_code") or "TBD"
                 html(f"""
                 <div class="ae-card" style="padding:20px; margin-bottom:12px; border:1px solid #C8D9C5;">
                     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
                         <span style="font-size:11px; font-weight:700; color:#2E7D32; background:#EBF2E9; padding:3px 10px; border-radius:100px;">
-                            {asg['subject_code']} • APPROVED
+                            {sub_code_disp} • APPROVED
                         </span>
                         <span class="ae-metric-pill pill-blue">{sec_badge}</span>
                     </div>
@@ -265,7 +266,7 @@ with tab_subjects:
                 """)
                 topic_in = st.text_input("Lecture Topic (optional):", key=f"topic_{asg['id']}", placeholder=f"e.g. {asg['subject_name']} Lecture")
                 if st.button(
-                    f"🚀 Start Attendance ({asg['subject_code']} — {sec_badge})",
+                    f"🚀 Start Attendance ({sub_code_disp} — {sec_badge})",
                     key=f"start_{asg['id']}",
                     type="primary",
                     use_container_width=True,

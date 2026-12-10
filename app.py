@@ -221,15 +221,19 @@ with right_col:
             """)
 
             if st.button(f"Enter as {sel_s['name'].split()[0]} →", key="btn_demo_student", use_container_width=True):
+                backend.sync_student_curriculum_subjects(sel_s["id"])
+                fresh_prof = backend.get_student_profile(sel_s["id"])
                 st.session_state["logged_in"] = True
                 st.session_state["role"] = "student"
                 st.session_state["user_id"] = sel_s["id"]
-                st.session_state["name"] = sel_s["name"]
-                st.session_state["email"] = sel_s["email"]
-                st.session_state["roll_no"] = sel_s["roll_no"]
-                st.session_state["department"] = sel_s.get("department") or "CSE"
-                st.session_state["branch"] = sel_s.get("branch") or "CSE"
-                st.session_state["section"] = sel_s.get("section") or "A"
+                st.session_state["name"] = fresh_prof.get("name") or sel_s["name"]
+                st.session_state["email"] = fresh_prof.get("email") or sel_s["email"]
+                st.session_state["roll_no"] = fresh_prof.get("roll_no") or sel_s["roll_no"]
+                st.session_state["department"] = fresh_prof.get("department") or sel_s.get("department") or "CSE"
+                st.session_state["branch"] = fresh_prof.get("branch") or sel_s.get("branch") or "CSE"
+                st.session_state["academic_year"] = fresh_prof.get("academic_year") or sel_s.get("academic_year") or "3rd Year"
+                st.session_state["semester"] = str(fresh_prof.get("semester") or sel_s.get("semester") or "5")
+                st.session_state["section"] = fresh_prof.get("section") or sel_s.get("section") or "A"
                 st.switch_page("pages/student.py")
 
         with c_demo_fac:
@@ -327,29 +331,29 @@ with right_col:
 
         c_reg_nav1, c_reg_nav2 = st.columns(2)
         with c_reg_nav1:
-            if st.button("🎓 Full Student Registration →", use_container_width=True):
+            if st.button("🎓 Full Student Registration →", type="secondary", use_container_width=True):
                 st.switch_page("pages/register.py")
         with c_reg_nav2:
-            if st.button("👨‍🏫 Faculty Registration & Subjects →", type="primary", use_container_width=True):
+            if st.button("👨‍🏫 Faculty Registration & Subjects →", type="secondary", use_container_width=True):
                 st.session_state["fac_reg_step"] = 1
                 st.switch_page("pages/faculty_register.py")
 
-        st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
         with st.form("student_quick_register_form"):
             st.markdown("**Quick Student Registration**")
+            active_branches = backend.get_active_branch_codes()
+            sem_labels = {s: f"Sem {s} ({backend.SEMESTER_TO_YEAR[s]})" for s in [str(i) for i in range(1, 9)]}
             c_r1, c_r2 = st.columns(2)
             with c_r1:
                 reg_name = st.text_input("Full Name *", placeholder="e.g. Jordan Smith")
                 reg_email = st.text_input("Email Address *", placeholder="e.g. jordan.s@university.edu")
-                reg_dept = st.selectbox("Department *", ["CSE", "ECE", "DSAI", "Computer Science & Engineering"])
-                reg_sem = st.selectbox("Current Semester *", ["1", "2", "3", "4", "5", "6", "7", "8"], index=4)
-                reg_pass = st.text_input("Password *", type="password", placeholder="Min 6 chars (letters + numbers)")
+                reg_branch = st.selectbox("Branch *", active_branches)
+                reg_sem = st.selectbox("Semester & Academic Year *", list(sem_labels.keys()), index=4, format_func=lambda s: sem_labels[s])
             with c_r2:
                 reg_roll = st.text_input("College Roll Number / Student ID *", placeholder="e.g. 2026CS105")
                 reg_phone = st.text_input("Phone Number *", placeholder="e.g. +91 9876543210")
-                reg_branch = st.selectbox("Branch *", backend.BRANCHES)
                 reg_sec = st.selectbox("Section", backend.get_configured_sections())
-                reg_cpass = st.text_input("Confirm Password *", type="password", placeholder="Re-enter password")
+                reg_pass = st.text_input("Password *", type="password", placeholder="Min 6 chars (letters + numbers)")
+            reg_cpass = st.text_input("Confirm Password *", type="password", placeholder="Re-enter password")
 
             btn_register = st.form_submit_button("Register Student & Proceed to Face Scan →", use_container_width=True)
 
@@ -359,12 +363,13 @@ with right_col:
                 roll_number=reg_roll,
                 email=reg_email,
                 phone=reg_phone,
-                department=reg_dept,
+                department=reg_branch,
                 branch=reg_branch,
                 semester=reg_sem,
                 section=reg_sec,
                 password=reg_pass,
                 confirm_password=reg_cpass,
+                academic_year=backend.SEMESTER_TO_YEAR[reg_sem],
             )
             if ok:
                 st.session_state["logged_in"] = True
