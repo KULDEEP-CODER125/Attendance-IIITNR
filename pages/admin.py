@@ -117,12 +117,18 @@ with tab_approvals:
                 with b_f1:
                     if st.button("✅ Approve Account", key=f"app_fac_{fac['id']}", use_container_width=True, disabled=(f_status == "APPROVED")):
                         ok_a, msg_a = backend.admin_set_faculty_status(actor_role, fac["id"], "APPROVED")
-                        st.success(msg_a) if ok_a else st.error(msg_a)
+                        if ok_a:
+                            st.success(msg_a)
+                        else:
+                            st.error(msg_a)
                         st.rerun()
                 with b_f2:
                     if st.button("❌ Reject Account", key=f"rej_fac_{fac['id']}", use_container_width=True, disabled=(f_status == "REJECTED")):
                         ok_r, msg_r = backend.admin_set_faculty_status(actor_role, fac["id"], "REJECTED")
-                        st.warning(msg_r) if ok_r else st.error(msg_r)
+                        if ok_r:
+                            st.warning(msg_r)
+                        else:
+                            st.error(msg_r)
                         st.rerun()
 
                 assigns = fac.get("assignments", [])
@@ -165,9 +171,11 @@ with tab_approvals:
                                     ok_e, msg_e = backend.admin_edit_assignment(
                                         actor_role, a["id"], e_yr, e_br, e_sem, s_map[e_sub_lbl], backend.normalize_section(e_sec)
                                     )
-                                    st.success(msg_e) if ok_e else st.error(msg_e)
                                     if ok_e:
+                                        st.success(msg_e)
                                         st.rerun()
+                                    else:
+                                        st.error(msg_e)
                             else:
                                 st.warning("No active official subjects exist for that class combination.")
 
@@ -241,9 +249,11 @@ with tab_catalog:
                 curriculum_version=new_ver,
                 allow_blank_code=True,
             )
-            st.success(s_msg) if ok_s else st.error(s_msg)
             if ok_s:
+                st.success(s_msg)
                 st.rerun()
+            else:
+                st.error(s_msg)
 
     with c_sec_mgr:
         st.markdown("#### 🏛️ Branches, Versions & Sections")
@@ -257,9 +267,11 @@ with tab_catalog:
                     br_name_in = st.text_input("Branch Name", placeholder="e.g. Mechanical Engineering")
                 if st.form_submit_button("Add Branch (8 Semesters)", use_container_width=True):
                     ok_b, b_msg = backend.admin_add_branch(actor_role, br_code_in, br_name_in)
-                    st.success(b_msg) if ok_b else st.error(b_msg)
                     if ok_b:
+                        st.success(b_msg)
                         st.rerun()
+                    else:
+                        st.error(b_msg)
 
             with st.form("admin_add_cv_form"):
                 cv_c1, cv_c2 = st.columns(2)
@@ -269,9 +281,11 @@ with tab_catalog:
                     cv_name_in = st.text_input("Version Title", placeholder="e.g. Revised 2026 Curriculum")
                 if st.form_submit_button("Add Curriculum Version", use_container_width=True):
                     ok_cv, cv_msg = backend.admin_add_curriculum_version(actor_role, cv_code_in, cv_name_in)
-                    st.success(cv_msg) if ok_cv else st.error(cv_msg)
                     if ok_cv:
+                        st.success(cv_msg)
                         st.rerun()
+                    else:
+                        st.error(cv_msg)
 
         st.markdown("##### 🏷️ Configure Class Sections")
         cur_sections = backend.get_configured_sections()
@@ -280,16 +294,21 @@ with tab_catalog:
             new_sec_in = st.text_input("Add Section Label:", placeholder="e.g. D or AI-1")
             if st.form_submit_button("➕ Add Section", use_container_width=True):
                 ok_sec, sec_msg = backend.admin_add_section(actor_role, new_sec_in)
-                st.success(sec_msg) if ok_sec else st.error(sec_msg)
                 if ok_sec:
+                    st.success(sec_msg)
                     st.rerun()
+                else:
+                    st.error(sec_msg)
 
         if len(cur_sections) > 1:
             rem_sec = st.selectbox("Remove Section:", cur_sections, key="sel_rem_sec")
             if st.button("🗑️ Remove Selected Section", type="secondary", use_container_width=True):
                 ok_rs, rs_msg = backend.admin_remove_section(actor_role, rem_sec)
-                st.info(rs_msg) if ok_rs else st.error(rs_msg)
-                st.rerun()
+                if ok_rs:
+                    st.info(rs_msg)
+                    st.rerun()
+                else:
+                    st.error(rs_msg)
 
     st.divider()
     st.markdown("#### 🔍 Browse, Filter & Verify Curriculum Subjects")
@@ -402,9 +421,11 @@ with tab_catalog:
                         is_compulsory=u_comp,
                         allow_blank_code=True,
                     )
-                    st.success(u_msg) if ok_u else st.error(u_msg)
                     if ok_u:
+                        st.success(u_msg)
                         st.rerun()
+                    else:
+                        st.error(u_msg)
 
         with c_ed2:
             st.markdown("**Quick Status & Safe Delete**")
@@ -412,8 +433,11 @@ with tab_catalog:
             toggle_lbl = "⏸️ Deactivate Subject" if is_act else "▶️ Activate Subject"
             if st.button(toggle_lbl, type="secondary", use_container_width=True):
                 ok_t, t_msg = backend.admin_toggle_subject_active(actor_role, picked_sub["id"], not is_act)
-                st.success(t_msg) if ok_t else st.error(t_msg)
-                st.rerun()
+                if ok_t:
+                    st.success(t_msg)
+                    st.rerun()
+                else:
+                    st.error(t_msg)
 
             if st.button("🗑️ Delete Subject (Safe Check)", type="secondary", use_container_width=True):
                 ok_d, d_msg = backend.admin_delete_subject(actor_role, picked_sub["id"])
@@ -440,9 +464,11 @@ with tab_catalog:
             ms_desc_in = st.text_input("Description (Optional)", placeholder="Course track overview...")
             if st.form_submit_button("➕ Add Minor Stream", use_container_width=True):
                 ok_ms, ms_msg = backend.admin_add_minor_stream(actor_role, ms_name_in, ms_desc_in)
-                st.success(ms_msg) if ok_ms else st.error(ms_msg)
                 if ok_ms:
+                    st.success(ms_msg)
                     st.rerun()
+                else:
+                    st.error(ms_msg)
 
     with cm2:
         st.markdown("**Assign Student Minor Stream**")
@@ -458,9 +484,11 @@ with tab_catalog:
                 if st.form_submit_button("Update Student Minor Stream →", use_container_width=True):
                     target_ms = None if sel_ms_lbl.startswith("None") else sel_ms_lbl
                     ok_am, am_msg = backend.admin_assign_student_minor_stream(actor_role, cur_stu["id"], target_ms)
-                    st.success(am_msg) if ok_am else st.error(am_msg)
                     if ok_am:
+                        st.success(am_msg)
                         st.rerun()
+                    else:
+                        st.error(am_msg)
 
 # =========================================================================
 # TAB 3: STUDENT SUBJECT REQUESTS REVIEW
@@ -562,9 +590,11 @@ with tab_requests:
                                     actor_role, req["id"], subject_code=app_code, subject_name=app_name,
                                     subject_type=app_type, location=app_loc, reviewer_email=email,
                                 )
-                                st.success(an_msg) if ok_an else st.error(an_msg)
                                 if ok_an:
+                                    st.success(an_msg)
                                     st.rerun()
+                                else:
+                                    st.error(an_msg)
 
                     with act_b:
                         class_subs = backend.get_subjects_for_class(req["academic_year"], req["branch"], req["semester"], active_only=True)
@@ -578,9 +608,11 @@ with tab_requests:
                                     ok_m, m_msg = backend.admin_match_request_to_existing_subject(
                                         actor_role, req["id"], m_map[chosen_match], reviewer_email=email,
                                     )
-                                    st.success(m_msg) if ok_m else st.error(m_msg)
                                     if ok_m:
+                                        st.success(m_msg)
                                         st.rerun()
+                                    else:
+                                        st.error(m_msg)
 
                     with act_c:
                         with st.form(f"reject_req_form_{req['id']}"):
@@ -589,9 +621,11 @@ with tab_requests:
                                 ok_rj, rj_msg = backend.admin_reject_subject_request(
                                     actor_role, req["id"], rej_reason, reviewer_email=email,
                                 )
-                                st.warning(rj_msg) if ok_rj else st.error(rj_msg)
                                 if ok_rj:
+                                    st.warning(rj_msg)
                                     st.rerun()
+                                else:
+                                    st.error(rj_msg)
 
 # =========================================================================
 # TAB 4: COLLEGE-WIDE ATTENDANCE REPORTS
@@ -669,5 +703,8 @@ with tab_network:
         n_gws = st.text_input("Approved Gateways:", value=net_cfg.get("allowed_gateways", ""))
         n_enf = st.checkbox("Enforce Academic Wi-Fi Check", value=bool(net_cfg.get("enforce_campus_network", True)))
         if st.form_submit_button("💾 Save Campus Network Policy", use_container_width=True):
-            ok_n, n_msg = backend.update_network_config(n_name, n_cidrs, n_gws, n_enf, updated_by=email)
-            st.success(n_msg) if ok_n else st.error(n_msg)
+            ok_n, n_msg = backend.update_network_config(n_name, n_cidrs, n_gws, n_enf, updated_by=email, actor_role=actor_role)
+            if ok_n:
+                st.success(n_msg)
+            else:
+                st.error(n_msg)

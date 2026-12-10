@@ -402,7 +402,10 @@ with tab_checkin:
                         submit_alt = st.form_submit_button("Submit In-Class Verification Request to Faculty", use_container_width=True)
                     if submit_alt:
                         ok_m, m_msg = backend.submit_manual_verification_request(user_id, name, sess_id, alt_reason)
-                        st.info(m_msg) if ok_m else st.warning(m_msg)
+                        if ok_m:
+                            st.info(m_msg)
+                        else:
+                            st.warning(m_msg)
 
 # =========================================================================
 # TAB 2: STUDENT PROFILE, AUTOMATIC SUBJECT BREAKDOWN & ELECTIVES/MINORS

@@ -3,6 +3,7 @@ AttendEase - Premium Botanical UI Design System
 Provides reusable themes, components, cards, and custom CSS styling.
 """
 
+import html as html_lib
 import streamlit as st
 
 
@@ -557,11 +558,13 @@ def status_badge(status: str) -> str:
     elif s in ["excused"]:
         return '<span class="ae-metric-pill pill-blue">◆ Excused</span>'
     else:
-        return f'<span class="ae-metric-pill pill-green">{status.title()}</span>'
+        return f'<span class="ae-metric-pill pill-green">{html_lib.escape(status.title())}</span>'
 
 
 def sidebar(role: str, name: str, user_email: str = ""):
     """Renders the AttendEase sidebar with navigation, profile info, and logout."""
+    safe_name = html_lib.escape(str(name or "User"))
+    safe_role = html_lib.escape(str(role or "user").title())
     with st.sidebar:
         html("""
         <div style="display:flex; align-items:center; gap:10px; margin-bottom:15px;">
@@ -580,8 +583,8 @@ def sidebar(role: str, name: str, user_email: str = ""):
                     {'🎓' if role == 'student' else ('🏛️' if role == 'admin' else '👨‍🏫')}
                 </div>
                 <div style="overflow:hidden;">
-                    <div style="font-weight:700; font-size:13.5px; color:#1E382B; text-overflow:ellipsis; white-space:nowrap;">{name}</div>
-                    <div style="font-size:11px; color:#69786E;">{role.title()} Account</div>
+                    <div style="font-weight:700; font-size:13.5px; color:#1E382B; text-overflow:ellipsis; white-space:nowrap;">{safe_name}</div>
+                    <div style="font-size:11px; color:#69786E;">{safe_role} Account</div>
                 </div>
             </div>
             <div style="margin-top:10px; padding-top:8px; border-top:1px solid #F0F4EE; display:flex; align-items:center; gap:6px;">
@@ -601,7 +604,10 @@ def sidebar(role: str, name: str, user_email: str = ""):
             except Exception:
                 pass
 
-            for key in ["logged_in", "role", "user_id", "name", "email", "active_session"]:
+            for key in [
+                "logged_in", "role", "user_id", "name", "email", "active_session",
+                "department", "branch", "academic_year", "semester", "section", "roll_no",
+            ]:
                 st.session_state.pop(key, None)
 
             st.switch_page("app.py")

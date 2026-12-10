@@ -107,17 +107,17 @@ with col_left:
         st.caption(f"📷 **{frame_prompts[current_idx]}**")
 
         html("""
-        <div class="biometric-frame" style="position:relative;">
+        <div class="biometric-frame" style="margin-bottom:8px;">
             <span class="biometric-badge">Align Your Face Inside the Center Guide</span>
-            <div style="font-size:11.5px; color:#4E6355; margin-bottom:6px;">
+            <div style="font-size:11.5px; color:#4E6355;">
                 Live YuNet detector verifies single-face visibility, lighting & sharpness before accepting each frame.
             </div>
+        </div>
         """)
         cam_img = st.camera_input(
             f"Capture Enrollment Frame #{len(captured_frames) + 1}",
             key=f"enroll_cam_{len(captured_frames)}",
         )
-        html("</div>")
 
         if cam_img is not None:
             with st.spinner("Detecting face, checking quality, and extracting 128-D SFace features..."):

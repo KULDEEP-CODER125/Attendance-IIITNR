@@ -3172,26 +3172,31 @@ def update_network_config(
     allowed_gateways: str,
     enforce_campus_network: bool,
     updated_by: str = "admin",
+    actor_role: str = "unauthorized",
 ) -> Tuple[bool, str]:
+    if actor_role != "admin":
+        return False, "Unauthorized: Only administrators can update campus network policies."
     parsed = network_service.parse_cidr_list(allowed_cidrs)
     if enforce_campus_network and not parsed:
         return False, "Please provide at least one valid CIDR subnet."
     conn = get_db_connection()
-    cur = conn.cursor()
-    now_iso = datetime.now(timezone.utc).isoformat()
-    cur.execute("""
-    INSERT INTO network_config (id, campus_name, allowed_cidrs, allowed_gateways, enforce_campus_network, updated_by, updated_at)
-    VALUES (1, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET
-        campus_name = excluded.campus_name,
-        allowed_cidrs = excluded.allowed_cidrs,
-        allowed_gateways = excluded.allowed_gateways,
-        enforce_campus_network = excluded.enforce_campus_network,
-        updated_by = excluded.updated_by,
-        updated_at = excluded.updated_at
-    """, (campus_name.strip() or "University Academic Wi-Fi", allowed_cidrs.strip(), allowed_gateways.strip(), 1 if enforce_campus_network else 0, updated_by, now_iso))
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cur.execute("""
+        INSERT INTO network_config (id, campus_name, allowed_cidrs, allowed_gateways, enforce_campus_network, updated_by, updated_at)
+        VALUES (1, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            campus_name = excluded.campus_name,
+            allowed_cidrs = excluded.allowed_cidrs,
+            allowed_gateways = excluded.allowed_gateways,
+            enforce_campus_network = excluded.enforce_campus_network,
+            updated_by = excluded.updated_by,
+            updated_at = excluded.updated_at
+        """, (campus_name.strip() or "University Academic Wi-Fi", allowed_cidrs.strip(), allowed_gateways.strip(), 1 if enforce_campus_network else 0, updated_by, now_iso))
+        conn.commit()
+    finally:
+        conn.close()
     return True, "Authorized campus network policy updated."
 
 
@@ -3371,16 +3376,38 @@ def create_faculty_session(
     }
 
 
-def end_faculty_session(session_id: str) -> bool:
+def end_faculty_session(
+    session_id: str,
+    actor_faculty_id: Optional[str] = None,
+    actor_role: str = "unauthorized",
+) -> bool:
+    """Ends an active attendance session. Only an admin or the owning faculty member may end a session."""
+    if not session_id:
+        return False
+    role_clean = (actor_role or "").strip().lower()
+    if role_clean not in ("admin", "faculty"):
+        return False
+    if role_clean == "faculty" and not (actor_faculty_id and str(actor_faculty_id).strip()):
+        return False
+
     conn = get_db_connection()
-    cur = conn.cursor()
-    ended_at = datetime.now(timezone.utc).isoformat()
-    cur.execute("UPDATE sessions SET status = 'completed', ended_at = ? WHERE id = ?", (ended_at, session_id))
-    affected = cur.rowcount
-    cur.execute("UPDATE attendance_sessions SET status = 'completed' WHERE id = ?", (session_id,))
-    conn.commit()
-    conn.close()
-    return affected > 0
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT faculty_id FROM sessions WHERE id = ?", (session_id,))
+        row = cur.fetchone()
+        if not row:
+            return False
+        if role_clean == "faculty" and str(row["faculty_id"]) != str(actor_faculty_id).strip():
+            return False
+
+        ended_at = datetime.now(timezone.utc).isoformat()
+        cur.execute("UPDATE sessions SET status = 'completed', ended_at = ? WHERE id = ?", (ended_at, session_id))
+        affected = cur.rowcount
+        cur.execute("UPDATE attendance_sessions SET status = 'completed' WHERE id = ?", (session_id,))
+        conn.commit()
+        return affected > 0
+    finally:
+        conn.close()
 
 
 def _hydrate_session_row(row: sqlite3.Row) -> Dict[str, Any]:
@@ -3696,7 +3723,12 @@ def get_manual_verification_requests(session_id: Optional[str] = None) -> List[D
     return rows
 
 
-def resolve_manual_verification_request(request_id: str, approved: bool, faculty_name: str) -> bool:
+def resolve_manual_verification_request(
+    request_id: str,
+    approved: bool,
+    faculty_name: str,
+    actor_faculty_id: Optional[str] = None,
+) -> bool:
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("SELECT * FROM manual_verification_requests WHERE id = ?", (request_id,))
@@ -3705,9 +3737,12 @@ def resolve_manual_verification_request(request_id: str, approved: bool, faculty
         conn.close()
         return False
 
-    # Enforce eligibility even on manual review resolution: never add unauthorized students!
-    cur.execute("SELECT academic_class_id, section, subject_id FROM sessions WHERE id = ?", (req["session_id"],))
+    # Enforce session ownership and student eligibility before resolving!
+    cur.execute("SELECT faculty_id, academic_class_id, section, subject_id FROM sessions WHERE id = ?", (req["session_id"],))
     srow = cur.fetchone()
+    if actor_faculty_id and srow and str(srow["faculty_id"]) != str(actor_faculty_id):
+        conn.close()
+        return False
     if approved and srow and srow["academic_class_id"]:
         eligible_ids = {s["id"] for s in get_eligible_students_for_assignment(srow["academic_class_id"], srow["section"], srow["subject_id"])}
         if req["student_id"] not in eligible_ids:
@@ -3724,7 +3759,7 @@ def resolve_manual_verification_request(request_id: str, approved: bool, faculty
     conn.close()
 
     if approved:
-        manual_mark_student(req["session_id"], req["student_id"], req["student_name"], "present")
+        manual_mark_student(req["session_id"], req["student_id"], req["student_name"], "present", actor_faculty_id=actor_faculty_id)
     return True
 
 
@@ -3803,13 +3838,22 @@ def get_all_attendance_records(faculty_id: Optional[str] = None) -> List[Dict[st
     return rows
 
 
-def manual_mark_student(session_id: str, student_id: str, student_name: str, status: str) -> bool:
-    """Manually marks/overrides an ELIGIBLE student's status for a session."""
+def manual_mark_student(
+    session_id: str,
+    student_id: str,
+    student_name: str,
+    status: str,
+    actor_faculty_id: Optional[str] = None,
+) -> bool:
+    """Manually marks/overrides an ELIGIBLE student's status for a faculty member's own session."""
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("SELECT subject_id, subject_name, faculty_id, academic_class_id, section FROM sessions WHERE id = ?", (session_id,))
     s_row = cur.fetchone()
     if not s_row:
+        conn.close()
+        return False
+    if actor_faculty_id and str(s_row["faculty_id"]) != str(actor_faculty_id):
         conn.close()
         return False
 
@@ -3865,9 +3909,9 @@ def get_faculty_attendance_report(faculty_id: str) -> Dict[str, Any]:
         present_cnt = sum(1 for r in records if r.get("session_id") in sub_sess_ids and str(r.get("attendance_status", "")).upper() in ("PRESENT", "LATE"))
         total_possible = max(0, eligible_cnt * len(sub_sessions))
         absent_cnt = max(0, total_possible - present_cnt)
-        pct = round((present_cnt / total_possible * 100.0), 1) if total_possible > 0 else 0.0
+        pct = f"{round((present_cnt / total_possible * 100.0), 1)}%" if total_possible > 0 else "No sessions"
         subject_summary.append({
-            "Subject": f"{a['subject_code']} — {a['subject_name']}",
+            "Subject": f"{a.get('subject_code') or 'TBD'} — {a['subject_name']}",
             "Academic Class": f"{a['academic_year']} {a['branch']} Sem {a['semester']}",
             "Section": a["section_label"],
             "Sessions Held": len(sub_sessions),

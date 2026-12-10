@@ -33,7 +33,11 @@ if st.session_state.get("role") != "faculty":
         st.switch_page("app.py")
     st.stop()
 
-user_id = st.session_state.get("user_id", "fac_01")
+user_id = st.session_state.get("user_id")
+actor_role = st.session_state.get("role", "unauthorized")
+if not user_id:
+    st.error("Security Violation: Authenticated faculty identity is missing.")
+    st.stop()
 fac_prof = backend.get_faculty_profile(user_id)
 name = fac_prof.get("full_name") or st.session_state.get("name", "Faculty")
 email = fac_prof.get("email") or st.session_state.get("email", "")
@@ -187,9 +191,11 @@ with tab_subjects:
                 st.code(full_qr_payload, language="text")
 
             if st.button("🛑 End Attendance Session", type="primary", use_container_width=True):
-                backend.end_faculty_session(sess_id)
-                st.success("Attendance session ended!")
-                st.rerun()
+                if backend.end_faculty_session(sess_id, actor_faculty_id=user_id, actor_role=actor_role):
+                    st.success("Attendance session ended!")
+                    st.rerun()
+                else:
+                    st.error("Unauthorized: You can only end your own attendance session.")
 
         with col_lists:
             sub_tab_ver, sub_tab_pend = st.tabs([
@@ -327,13 +333,13 @@ with tab_live:
                         b1, b2 = st.columns(2)
                         with b1:
                             if st.button("✅ Approve Present", key=f"f_app_{req['id']}", use_container_width=True):
-                                ok_m = backend.resolve_manual_verification_request(req["id"], True, name)
+                                ok_m = backend.resolve_manual_verification_request(req["id"], True, name, actor_faculty_id=user_id)
                                 if not ok_m:
-                                    st.error("Student is not eligible for this session's class/section.")
+                                    st.error("Student is not eligible or session belongs to another faculty.")
                                 st.rerun()
                         with b2:
                             if st.button("❌ Reject", key=f"f_rej_{req['id']}", use_container_width=True):
-                                backend.resolve_manual_verification_request(req["id"], False, name)
+                                backend.resolve_manual_verification_request(req["id"], False, name, actor_faculty_id=user_id)
                                 st.rerun()
 
         with c_r2:
@@ -347,7 +353,7 @@ with tab_live:
                     ov_stat = st.selectbox("Status:", ["Present", "Absent", "Late", "Excused"])
                     if st.form_submit_button("Apply Override →", use_container_width=True):
                         chosen = stu_map[pick_stu]
-                        ok_ov = backend.manual_mark_student(target_sid, chosen["id"], chosen["name"], ov_stat.lower())
+                        ok_ov = backend.manual_mark_student(target_sid, chosen["id"], chosen["name"], ov_stat.lower(), actor_faculty_id=user_id)
                         if ok_ov:
                             st.success(f"Updated {chosen['name']} to {ov_stat}.")
                             st.rerun()

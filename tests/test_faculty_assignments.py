@@ -262,7 +262,10 @@ class FacultyAssignmentTests(unittest.TestCase):
         self.assertFalse(dup_att["success"])
         self.assertIn("duplicate", dup_att["message"].lower())
 
-        backend.end_faculty_session(sess_cse_a["id"])
+        # Reject ending session without authenticated role/owner or by another faculty member
+        self.assertFalse(backend.end_faculty_session(sess_cse_a["id"]))
+        self.assertFalse(backend.end_faculty_session(sess_cse_a["id"], actor_faculty_id=fac1["id"], actor_role="faculty"))
+        self.assertTrue(backend.end_faculty_session(sess_cse_a["id"], actor_faculty_id=fac2["id"], actor_role="faculty"))
 
         # ------------------------------------------------------------------
         # Scenario 11: NULL-section assignment (2nd Year DSAI Sem 3 NULL) loads ALL eligible sections of that class only
