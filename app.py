@@ -3,7 +3,11 @@ AttendEase - Smart Attendance Management System
 Elevated Botanical Login, Student Registration & Faculty Onboarding Portal
 """
 
+import importlib
 import streamlit as st
+import services.ui as _ui_mod
+if not hasattr(_ui_mod, "clear_attendance_verification_state"):
+    importlib.reload(_ui_mod)
 from services.ui import apply_theme, clear_attendance_verification_state, html
 import backend
 

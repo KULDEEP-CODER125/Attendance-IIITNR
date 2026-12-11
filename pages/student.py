@@ -4,9 +4,13 @@ Real-Time Verified Attendance + Official Subject Selection + Missing Subject Sug
 + Dynamic Subject Breakdown (Zero Fake Metrics) + Attendance History + Biometric Controls
 """
 
+import importlib
 import pandas as pd
 import streamlit as st
 
+import services.ui as _ui_mod
+if not hasattr(_ui_mod, "clear_attendance_verification_state"):
+    importlib.reload(_ui_mod)
 from services.ui import (
     apply_theme,
     hero,
