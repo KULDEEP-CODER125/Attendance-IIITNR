@@ -12,6 +12,7 @@ from services.ui import (
     hero,
     metric_card,
     attendance_threshold_guard,
+    clear_attendance_verification_state,
     empty_state,
     sidebar,
     html,
@@ -38,7 +39,13 @@ if st.session_state.get("role") != "student":
     st.stop()
 
 # Authenticated student details (strictly from server-authenticated session state)
-user_id = st.session_state.get("user_id", "stu_01")
+user_id = st.session_state.get("user_id")
+if not user_id:
+    st.error("Security Violation: Authenticated student identity is missing.")
+    st.stop()
+if st.session_state.get("_stu_portal_owner") != user_id:
+    clear_attendance_verification_state()
+    st.session_state["_stu_portal_owner"] = user_id
 student_prof = backend.get_student_profile(user_id)
 name = student_prof.get("name") or st.session_state.get("name", "Student")
 email = student_prof.get("email") or st.session_state.get("email", "")
@@ -216,16 +223,25 @@ with tab_checkin:
             </div>
             """)
         else:
-            wifi_key = f"wifi_res_{sess_id}"
-            qr_key = f"qr_payload_{sess_id}"
-            attempts_key = f"face_attempts_{sess_id}"
-            liveness_frame1_key = f"live_frame1_{sess_id}"
+            wifi_key = f"wifi_res_{user_id}_{sess_id}"
+            qr_key = f"qr_verified_{user_id}_{sess_id}"
+            attempts_key = f"face_attempts_{user_id}_{sess_id}"
+            liveness_frame1_key = f"live_frame1_{user_id}_{sess_id}"
             MAX_FACE_ATTEMPTS = 3
 
             wifi_res = st.session_state.get(wifi_key)
             wifi_done = bool(wifi_res and wifi_res.get("authorized"))
-            qr_payload = st.session_state.get(qr_key)
-            qr_done = bool(qr_payload)
+            qr_state = st.session_state.get(qr_key)
+            qr_done = bool(
+                isinstance(qr_state, dict)
+                and qr_state.get("student_id") == user_id
+                and qr_state.get("session_id") == sess_id
+                and qr_state.get("grant_token")
+                and qr_state.get("qr_payload")
+            )
+            qr_payload = qr_state.get("qr_payload") if qr_done else None
+            stage2_grant = qr_state.get("grant_token") if qr_done else None
+            stage2_attempt_id = qr_state.get("attempt_id") if qr_done else None
             attempts_used = int(st.session_state.get(attempts_key, 0))
 
             # Progress Stepper
@@ -298,30 +314,42 @@ with tab_checkin:
                     if not decoded:
                         st.warning("Could not read a QR code in this frame. Hold steady and ensure the entire QR is visible.")
                     else:
-                        q_ok, matched_sid, _, q_msg = backend.validate_student_qr_scan(user_id, decoded)
-                        if q_ok and matched_sid == sess_id:
-                            st.session_state[qr_key] = decoded
-                            st.success(q_msg)
+                        s2_res = backend.complete_stage2_qr_verification(user_id, sess_id, decoded)
+                        if s2_res["success"]:
+                            grant = s2_res["grant"]
+                            st.session_state[qr_key] = {
+                                "qr_payload": decoded.strip(),
+                                "grant_token": grant["grant_token"],
+                                "attempt_id": grant["attempt_id"],
+                                "student_id": user_id,
+                                "session_id": sess_id,
+                                "validated_at": grant["validated_at"],
+                            }
+                            st.success(s2_res["message"])
                             st.rerun()
-                        elif q_ok and matched_sid != sess_id:
-                            st.error("Scanned QR belongs to a different session.")
                         else:
-                            st.error(q_msg)
+                            st.error(s2_res["message"])
 
                 with st.expander("Camera glare on projector? Paste the signed live QR payload"):
                     with st.form(f"qr_payload_form_{sess_id}"):
                         pasted_qr = st.text_input("Signed QR Payload (AE:...):", placeholder="AE:<session_id>:<slot>:<hmac>")
                         submit_qr_txt = st.form_submit_button("Validate QR Payload Server-Side →", use_container_width=True)
                     if submit_qr_txt:
-                        q_ok, matched_sid, _, q_msg = backend.validate_student_qr_scan(user_id, pasted_qr.strip())
-                        if q_ok and matched_sid == sess_id:
-                            st.session_state[qr_key] = pasted_qr.strip()
-                            st.success(q_msg)
+                        s2_res = backend.complete_stage2_qr_verification(user_id, sess_id, pasted_qr.strip())
+                        if s2_res["success"]:
+                            grant = s2_res["grant"]
+                            st.session_state[qr_key] = {
+                                "qr_payload": pasted_qr.strip(),
+                                "grant_token": grant["grant_token"],
+                                "attempt_id": grant["attempt_id"],
+                                "student_id": user_id,
+                                "session_id": sess_id,
+                                "validated_at": grant["validated_at"],
+                            }
+                            st.success(s2_res["message"])
                             st.rerun()
-                        elif q_ok and matched_sid != sess_id:
-                            st.error("Token belongs to a different session.")
                         else:
-                            st.error(q_msg)
+                            st.error(s2_res["message"])
 
             # STEP 3 & 4: LIVE FACE VERIFICATION
             st.markdown("#### 📸 Step 3: Live Face Verification & Confirmation")
@@ -343,31 +371,40 @@ with tab_checkin:
                 </div>
                 """)
 
+                if st.button("✖ Cancel Attendance Attempt", type="secondary", key=f"cancel_att_{user_id}_{sess_id}"):
+                    backend.cancel_qr_verification_attempt(stage2_attempt_id)
+                    st.session_state.pop(qr_key, None)
+                    st.session_state.pop(liveness_frame1_key, None)
+                    st.session_state.pop(attempts_key, None)
+                    st.info("Attendance verification attempt cancelled. Scan a fresh QR code when ready.")
+                    st.rerun()
+
                 if attempts_used >= MAX_FACE_ATTEMPTS:
                     st.error("Maximum face verification attempts reached for this session. Please use the safe alternative verification below.")
                 else:
                     frame1_bytes = st.session_state.get(liveness_frame1_key)
                     if frame1_bytes is None:
                         st.info("📷 **Liveness Frame 1 of 2:** Look directly at the camera and capture your first live frame.")
-                        cam_f1 = st.camera_input("Capture Live Face Frame 1", key=f"live_cam_f1_{sess_id}_{attempts_used}")
+                        cam_f1 = st.camera_input("Capture Live Face Frame 1", key=f"live_cam_f1_{user_id}_{sess_id}_{attempts_used}")
                         if cam_f1 is not None:
                             st.session_state[liveness_frame1_key] = cam_f1.getvalue()
                             st.rerun()
                     else:
                         st.info("📷 **Liveness Frame 2 of 2:** Blink or slightly tilt your head, then capture Frame 2.")
-                        if st.button("🔄 Retake Frame 1"):
+                        if st.button("🔄 Retake Frame 1", type="secondary"):
                             st.session_state.pop(liveness_frame1_key, None)
                             st.rerun()
 
-                        cam_f2 = st.camera_input("Capture Live Face Frame 2 (Liveness)", key=f"live_cam_f2_{sess_id}_{attempts_used}")
+                        cam_f2 = st.camera_input("Capture Live Face Frame 2 (Liveness)", key=f"live_cam_f2_{user_id}_{sess_id}_{attempts_used}")
                         if cam_f2 is not None:
-                            with st.spinner("Running YuNet face detection, anti-spoofing liveness, and backend SFace cosine matching..."):
+                            with st.spinner("Enhancing indoor light if needed, running YuNet, liveness & SFace matching..."):
                                 verify_res = backend.verify_and_mark_face_attendance(
                                     authenticated_student_id=user_id,
                                     submitted_student_id=user_id,
                                     session_id=sess_id,
                                     qr_payload=qr_payload,
                                     probe_frames=[frame1_bytes, cam_f2.getvalue()],
+                                    stage2_grant=stage2_grant,
                                 )
 
                             face_r = verify_res.get("face_result")
@@ -386,7 +423,9 @@ with tab_checkin:
                             else:
                                 st.session_state[attempts_key] = attempts_used + 1
                                 st.session_state.pop(liveness_frame1_key, None)
-                                if verify_res.get("error_code") == "QR_INVALID_OR_EXPIRED":
+                                # Preserve Stage 2 QR verification across Stage 3 face retries & 10s QR rollovers!
+                                # Clear only if the grant itself was explicitly revoked/invalidated or session ended.
+                                if verify_res.get("error_code") in ("STAGE2_GRANT_INVALID", "STAGE2_GRANT_REVOKED", "SESSION_ENDED"):
                                     st.session_state.pop(qr_key, None)
                                 st.error(verify_res["message"])
 

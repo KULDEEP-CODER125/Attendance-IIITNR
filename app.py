@@ -4,7 +4,7 @@ Elevated Botanical Login, Student Registration & Faculty Onboarding Portal
 """
 
 import streamlit as st
-from services.ui import apply_theme, html
+from services.ui import apply_theme, clear_attendance_verification_state, html
 import backend
 
 st.set_page_config(
@@ -221,6 +221,7 @@ with right_col:
             """)
 
             if st.button(f"Enter as {sel_s['name'].split()[0]} →", key="btn_demo_student", use_container_width=True):
+                clear_attendance_verification_state()
                 backend.sync_student_curriculum_subjects(sel_s["id"])
                 fresh_prof = backend.get_student_profile(sel_s["id"])
                 st.session_state["logged_in"] = True
@@ -294,6 +295,7 @@ with right_col:
             else:
                 ok, user_data, msg = backend.authenticate_user(email.strip(), password)
                 if ok:
+                    clear_attendance_verification_state()
                     st.session_state["logged_in"] = True
                     st.session_state["role"] = user_data["role"]
                     st.session_state["user_id"] = user_data["id"]

@@ -3507,6 +3507,44 @@ def reset_or_launch_demo_session():
 
 # ---------------- STUDENT ATTENDANCE VERIFICATION ----------------
 
+_REVOKED_STAGE2_ATTEMPTS = set()
+_CONSUMED_STAGE2_ATTEMPTS = set()
+
+
+def _check_student_session_eligibility_and_replay(
+    student_id: str,
+    sess_id: str,
+    sess_data: Optional[Dict[str, Any]],
+    scanned_data: str,
+) -> Tuple[bool, str]:
+    """Verifies official subject enrollment, non-duplicate attendance, and QR token replay."""
+    subject_id = (sess_data or {}).get("subject_id")
+    class_id = (sess_data or {}).get("academic_class_id")
+    if subject_id and not student_enrolled_in_official_subject(student_id, subject_id, class_id):
+        return (
+            False,
+            "You are not enrolled in this official subject. Attendance is allowed only for your approved subject selections.",
+        )
+
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id FROM attendance_records WHERE student_id = ? AND session_id = ? AND upper(attendance_status) IN ('PRESENT', 'LATE')",
+            (student_id, sess_id),
+        )
+        if cur.fetchone():
+            return False, "Duplicate attendance blocked: You have already marked attendance for this session."
+
+        tok_hash = qr_service.hash_qr_payload(scanned_data)
+        cur.execute("SELECT id FROM qr_token_usage WHERE student_id = ? AND token_hash = ?", (student_id, tok_hash))
+        if cur.fetchone():
+            return False, "This QR token has already been used. Please scan a fresh code."
+        return True, "OK"
+    finally:
+        conn.close()
+
+
 def validate_student_qr_scan(
     student_id: str,
     scanned_data: str,
@@ -3524,34 +3562,69 @@ def validate_student_qr_scan(
     if not ok:
         return False, sess_id, sess_data, msg
 
-    subject_id = (sess_data or {}).get("subject_id")
-    class_id = (sess_data or {}).get("academic_class_id")
-    if subject_id and not student_enrolled_in_official_subject(student_id, subject_id, class_id):
-        return (
-            False,
-            sess_id,
-            sess_data,
-            "You are not enrolled in this official subject. Attendance is allowed only for your approved subject selections.",
-        )
-
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT id FROM attendance_records WHERE student_id = ? AND session_id = ? AND upper(attendance_status) IN ('PRESENT', 'LATE')",
-        (student_id, sess_id),
+    elig_ok, elig_msg = _check_student_session_eligibility_and_replay(
+        student_id=student_id,
+        sess_id=sess_id,
+        sess_data=sess_data,
+        scanned_data=scanned_data,
     )
-    if cur.fetchone():
-        conn.close()
-        return False, sess_id, sess_data, "Duplicate attendance blocked: You have already marked attendance for this session."
+    if not elig_ok:
+        return False, sess_id, sess_data, elig_msg
 
-    tok_hash = qr_service.hash_qr_payload(scanned_data)
-    cur.execute("SELECT id FROM qr_token_usage WHERE student_id = ? AND token_hash = ?", (student_id, tok_hash))
-    if cur.fetchone():
-        conn.close()
-        return False, sess_id, sess_data, "This QR token has already been used. Please scan a fresh code."
-
-    conn.close()
     return True, sess_id, sess_data, msg
+
+
+def complete_stage2_qr_verification(
+    student_id: str,
+    session_id: str,
+    scanned_data: str,
+    now_ts: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Validates Stage 2 QR strictly within its active 10s window and binds a server-signed
+    Stage 2 verification grant to (student_id, session_id, qr_payload, attempt_id)
+    so Stage 3 Face + Liveness does not reset if the 10s QR window flips.
+    """
+    if not student_id or not session_id:
+        return {"success": False, "matched_session_id": None, "grant": None, "message": "Missing student or session identity."}
+
+    ok, matched_sid, sess_data, msg = validate_student_qr_scan(
+        student_id=student_id,
+        scanned_data=scanned_data,
+        now_ts=now_ts,
+    )
+    if not ok:
+        return {"success": False, "matched_session_id": matched_sid, "grant": None, "message": msg}
+
+    if str(matched_sid) != str(session_id):
+        return {
+            "success": False,
+            "matched_session_id": matched_sid,
+            "grant": None,
+            "message": "Scanned QR belongs to a different attendance session.",
+        }
+
+    grant = qr_service.issue_stage2_qr_grant(
+        student_id=student_id,
+        session_id=session_id,
+        qr_payload=scanned_data.strip(),
+        now_ts=now_ts,
+    )
+    return {
+        "success": True,
+        "matched_session_id": matched_sid,
+        "session": sess_data,
+        "grant": grant,
+        "message": msg,
+    }
+
+
+def cancel_qr_verification_attempt(attempt_id: Optional[str]) -> None:
+    """Revokes a Stage 2 grant attempt ID when the student cancels an attendance attempt."""
+    if attempt_id and str(attempt_id).strip():
+        if len(_REVOKED_STAGE2_ATTEMPTS) > 10_000:
+            _REVOKED_STAGE2_ATTEMPTS.clear()
+        _REVOKED_STAGE2_ATTEMPTS.add(str(attempt_id).strip())
 
 
 def verify_and_mark_face_attendance(
@@ -3563,6 +3636,7 @@ def verify_and_mark_face_attendance(
     client_ip: Optional[str] = None,
     threshold: float = face_service.DEFAULT_MATCH_THRESHOLD,
     now_ts: Optional[int] = None,
+    stage2_grant: Optional[str] = None,
 ) -> Dict[str, Any]:
     if not authenticated_student_id or authenticated_student_id != submitted_student_id:
         return {"success": False, "error_code": "IDENTITY_MISMATCH", "message": "Security violation: You cannot submit attendance for another student's ID.", "face_result": None}
@@ -3571,18 +3645,55 @@ def verify_and_mark_face_attendance(
     if not net_res["authorized"]:
         return {"success": False, "error_code": "UNAUTHORIZED_NETWORK", "message": net_res["message"], "network_result": net_res, "face_result": None}
 
-    qr_ok, matched_sid, sess_data, qr_msg = validate_student_qr_scan(
-        student_id=authenticated_student_id,
-        scanned_data=qr_payload,
-        now_ts=now_ts,
-    )
-    if not qr_ok or matched_sid != session_id:
-        return {
-            "success": False,
-            "error_code": "QR_INVALID_OR_EXPIRED" if ("expired" in qr_msg.lower() or "invalid" in qr_msg.lower() or "duplicate" in qr_msg.lower() or "used" in qr_msg.lower()) else "STUDENT_NOT_ELIGIBLE",
-            "message": qr_msg if matched_sid == session_id or not qr_ok else "QR code does not belong to the selected session.",
-            "face_result": None,
-        }
+    attempt_id: Optional[str] = None
+    if stage2_grant:
+        student_prof = get_student_profile(authenticated_student_id)
+        active_sessions = get_active_sessions()
+        g_ok, sess_data, attempt_id, g_msg = qr_service.verify_stage2_qr_grant(
+            grant_token=stage2_grant,
+            authenticated_student_id=authenticated_student_id,
+            expected_session_id=session_id,
+            qr_payload=qr_payload,
+            active_sessions=active_sessions,
+            student_profile=student_prof,
+            now_ts=now_ts,
+        )
+        if not g_ok:
+            err_code = "SESSION_ENDED" if ("inactive" in g_msg.lower() or "session window" in g_msg.lower()) else "STAGE2_GRANT_INVALID"
+            return {"success": False, "error_code": err_code, "message": g_msg, "face_result": None}
+        if attempt_id in _REVOKED_STAGE2_ATTEMPTS or attempt_id in _CONSUMED_STAGE2_ATTEMPTS:
+            return {
+                "success": False,
+                "error_code": "STAGE2_GRANT_REVOKED",
+                "message": "This QR verification attempt was cancelled or already used. Please scan a fresh QR code.",
+                "face_result": None,
+            }
+        elig_ok, elig_msg = _check_student_session_eligibility_and_replay(
+            student_id=authenticated_student_id,
+            sess_id=session_id,
+            sess_data=sess_data,
+            scanned_data=qr_payload,
+        )
+        if not elig_ok:
+            return {
+                "success": False,
+                "error_code": "DUPLICATE_ATTENDANCE" if "duplicate" in elig_msg.lower() else "STUDENT_NOT_ELIGIBLE",
+                "message": elig_msg,
+                "face_result": None,
+            }
+    else:
+        qr_ok, matched_sid, sess_data, qr_msg = validate_student_qr_scan(
+            student_id=authenticated_student_id,
+            scanned_data=qr_payload,
+            now_ts=now_ts,
+        )
+        if not qr_ok or matched_sid != session_id:
+            return {
+                "success": False,
+                "error_code": "QR_INVALID_OR_EXPIRED" if ("expired" in qr_msg.lower() or "invalid" in qr_msg.lower() or "duplicate" in qr_msg.lower() or "used" in qr_msg.lower()) else "STUDENT_NOT_ELIGIBLE",
+                "message": qr_msg if matched_sid == session_id or not qr_ok else "QR code does not belong to the selected session.",
+                "face_result": None,
+            }
 
     stored_emb, emb_msg = _get_decrypted_embedding_server_only(authenticated_student_id)
     if stored_emb is None:
@@ -3634,6 +3745,10 @@ def verify_and_mark_face_attendance(
         return {"success": False, "error_code": "DUPLICATE_ATTENDANCE", "message": "Duplicate attendance blocked: You have already marked attendance for this session.", "face_result": face_res}
 
     conn.close()
+    if attempt_id:
+        if len(_CONSUMED_STAGE2_ATTEMPTS) > 10_000:
+            _CONSUMED_STAGE2_ATTEMPTS.clear()
+        _CONSUMED_STAGE2_ATTEMPTS.add(attempt_id)
     return {
         "success": True,
         "error_code": None,

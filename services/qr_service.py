@@ -15,16 +15,19 @@ import hmac
 import io
 import os
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 
 # Dynamic QR rotation interval in seconds (10s requirement)
 QR_VALIDITY_SECONDS = int(os.environ.get("ATTENDEASE_QR_INTERVAL", "10"))
 # Brief boundary tolerance in seconds when a student scans right as slot flips
 QR_GRACE_SECONDS = int(os.environ.get("ATTENDEASE_QR_GRACE", "2"))
+# Server-side Stage 3 face completion window once Stage 2 QR succeeded inside its 10s slot
+STAGE3_COMPLETION_TTL_SECONDS = int(os.environ.get("ATTENDEASE_STAGE3_TTL", "300"))
 
 
 def _get_qr_secret() -> str:
@@ -93,6 +96,144 @@ def _parse_iso_dt(dt_str: Optional[str]) -> Optional[datetime]:
         return None
 
 
+def _validate_session_and_eligibility(
+    session_id: str,
+    active_sessions: List[Dict[str, Any]],
+    student_profile: Optional[Dict[str, Any]],
+    now_ts: Optional[int] = None,
+) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    """Shared validation: session exists & active, not past session expiry_time, student class/section matches."""
+    matched_session = next((sess for sess in active_sessions if sess.get("id") == session_id), None)
+    if not matched_session or matched_session.get("status") != "active":
+        return False, None, "Invalid or inactive attendance session. Please scan the current class QR."
+
+    now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc) if now_ts is not None else datetime.now(timezone.utc)
+    expiry_dt = _parse_iso_dt(matched_session.get("expiry_time"))
+    if expiry_dt is not None and now_dt > expiry_dt:
+        return False, matched_session, "This attendance session window has expired."
+
+    if student_profile is not None:
+        sess_class_id = matched_session.get("academic_class_id")
+        if sess_class_id:
+            stu_class_id = student_profile.get("academic_class_id")
+            if not stu_class_id or str(stu_class_id) != str(sess_class_id):
+                return (
+                    False,
+                    matched_session,
+                    "You are not enrolled in the Academic Year, Branch, or Semester for this session.",
+                )
+
+        raw_sec = matched_session.get("section")
+        if raw_sec is not None and str(raw_sec).strip() != "":
+            sess_sec = str(raw_sec).strip()
+            stu_sec = str(student_profile.get("section") or "").strip()
+            if not stu_sec or stu_sec.lower() != sess_sec.lower():
+                return (
+                    False,
+                    matched_session,
+                    f"You are in Section '{stu_sec or 'N/A'}', which is not eligible for Section '{sess_sec}'.",
+                )
+        else:
+            sess_section = str(matched_session.get("class_section") or "All Sections").strip()
+            if not sess_class_id and sess_section.lower() not in ("all", "all sections", ""):
+                stu_sec = str(student_profile.get("section") or "").strip()
+                if stu_sec and stu_sec.lower() != sess_section.lower():
+                    return (
+                        False,
+                        matched_session,
+                        f"You are in Section '{stu_sec}', which is not eligible for this '{sess_section}' session.",
+                    )
+
+    return True, matched_session, "OK"
+
+
+def issue_stage2_qr_grant(
+    student_id: str,
+    session_id: str,
+    qr_payload: str,
+    attempt_id: Optional[str] = None,
+    now_ts: Optional[int] = None,
+    ttl_seconds: int = STAGE3_COMPLETION_TTL_SECONDS,
+) -> Dict[str, Any]:
+    """
+    Issues a server-signed HMAC grant locking a validated Stage 2 QR verification
+    to (attempt_id, student_id, session_id, qr_token_hash) so Stage 3 survives
+    normal Streamlit reruns and 10s QR rotation without trusting client state.
+    """
+    att_id = (attempt_id or f"att_{uuid.uuid4().hex[:12]}").strip()
+    qr_hash = hash_qr_payload(qr_payload)
+    validated_ts = int(now_ts if now_ts is not None else time.time())
+    expires_ts = validated_ts + max(30, int(ttl_seconds))
+    secret = _get_qr_secret()
+    raw = f"STAGE2:{att_id}:{student_id}:{session_id}:{qr_hash}:{validated_ts}:{expires_ts}:{secret}"
+    sig = hmac.new(secret.encode("utf-8"), raw.encode("utf-8"), hashlib.sha256).hexdigest()[:20]
+    grant_token = f"AEGRANT:{att_id}:{student_id}:{session_id}:{qr_hash}:{validated_ts}:{expires_ts}:{sig}"
+    return {
+        "grant_token": grant_token,
+        "attempt_id": att_id,
+        "student_id": student_id,
+        "session_id": session_id,
+        "qr_token_hash": qr_hash,
+        "validated_at": validated_ts,
+        "expires_at": expires_ts,
+    }
+
+
+def verify_stage2_qr_grant(
+    grant_token: str,
+    authenticated_student_id: str,
+    expected_session_id: str,
+    qr_payload: str,
+    active_sessions: List[Dict[str, Any]],
+    student_profile: Optional[Dict[str, Any]],
+    now_ts: Optional[int] = None,
+) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str], str]:
+    """
+    Verifies a server-issued Stage 2 QR verification grant bound to the exact
+    authenticated student, attendance session, attempt, and scanned QR payload.
+    Does not fail if the 10-second QR slot rotated during Stage 3 face capture.
+    """
+    try:
+        if not grant_token or not str(grant_token).startswith("AEGRANT:"):
+            return False, None, None, "Invalid Stage 2 verification grant. Please scan the live QR code."
+        parts = str(grant_token).strip().split(":")
+        if len(parts) != 8:
+            return False, None, None, "Malformed Stage 2 verification grant."
+        _, att_id, grant_stu, grant_sess, grant_qr_hash, val_str, exp_str, sig = parts
+        validated_ts = int(val_str)
+        expires_ts = int(exp_str)
+
+        secret = _get_qr_secret()
+        expected_raw = f"STAGE2:{att_id}:{grant_stu}:{grant_sess}:{grant_qr_hash}:{validated_ts}:{expires_ts}:{secret}"
+        expected_sig = hmac.new(secret.encode("utf-8"), expected_raw.encode("utf-8"), hashlib.sha256).hexdigest()[:20]
+        if not hmac.compare_digest(sig, expected_sig):
+            return False, None, att_id, "Security violation: Forged or corrupted QR verification grant."
+
+        if str(grant_stu) != str(authenticated_student_id):
+            return False, None, att_id, "Security violation: QR verification belongs to another student account."
+        if str(grant_sess) != str(expected_session_id):
+            return False, None, att_id, "QR verification belongs to a different attendance session."
+        if hash_qr_payload(qr_payload) != grant_qr_hash:
+            return False, None, att_id, "QR payload mismatch against validated Stage 2 grant."
+
+        current_time = int(now_ts if now_ts is not None else time.time())
+        if current_time > expires_ts:
+            return False, None, att_id, "Attendance completion window timed out. Please scan the current QR code."
+
+        ok_s, matched_session, msg_s = _validate_session_and_eligibility(
+            session_id=expected_session_id,
+            active_sessions=active_sessions,
+            student_profile=student_profile,
+            now_ts=now_ts,
+        )
+        if not ok_s:
+            return False, matched_session, att_id, msg_s
+
+        return True, matched_session, att_id, "Stage 2 QR verification grant confirmed."
+    except Exception as e:
+        return False, None, None, f"Invalid QR verification grant: {str(e)}"
+
+
 def validate_scanned_token(
     scanned_data: str,
     active_sessions: List[Dict[str, Any]],
@@ -132,59 +273,14 @@ def validate_scanned_token(
         else:
             return False, None, None, "Malformed QR code payload."
 
-        # Find session
-        matched_session = None
-        for sess in active_sessions:
-            if sess.get("id") == session_id:
-                matched_session = sess
-                break
-
-        if not matched_session or matched_session.get("status") != "active":
-            return False, session_id, None, "Invalid or inactive attendance session. Please scan the current class QR."
-
-        # Check overall session expiry_time
-        now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc) if now_ts is not None else datetime.now(timezone.utc)
-        expiry_dt = _parse_iso_dt(matched_session.get("expiry_time"))
-        if expiry_dt is not None and now_dt > expiry_dt:
-            return False, session_id, matched_session, "This attendance session window has expired."
-
-        # Check student academic class & section eligibility
-        if student_profile is not None:
-            sess_class_id = matched_session.get("academic_class_id")
-            if sess_class_id:
-                stu_class_id = student_profile.get("academic_class_id")
-                if not stu_class_id or str(stu_class_id) != str(sess_class_id):
-                    return (
-                        False,
-                        session_id,
-                        matched_session,
-                        "You are not enrolled in the Academic Year, Branch, or Semester for this session.",
-                    )
-
-            # Specific section vs NULL (All Sections)
-            raw_sec = matched_session.get("section")
-            if raw_sec is not None and str(raw_sec).strip() != "":
-                sess_sec = str(raw_sec).strip()
-                stu_sec = str(student_profile.get("section") or "").strip()
-                if not stu_sec or stu_sec.lower() != sess_sec.lower():
-                    return (
-                        False,
-                        session_id,
-                        matched_session,
-                        f"You are in Section '{stu_sec or 'N/A'}', which is not eligible for Section '{sess_sec}'.",
-                    )
-            else:
-                # Backward compatibility for sessions using class_section only
-                sess_section = str(matched_session.get("class_section") or "All Sections").strip()
-                if not sess_class_id and sess_section.lower() not in ("all", "all sections", ""):
-                    stu_sec = str(student_profile.get("section") or "").strip()
-                    if stu_sec and stu_sec.lower() != sess_section.lower():
-                        return (
-                            False,
-                            session_id,
-                            matched_session,
-                            f"You are in Section '{stu_sec}', which is not eligible for this '{sess_section}' session.",
-                        )
+        ok_sess, matched_session, sess_msg = _validate_session_and_eligibility(
+            session_id=session_id,
+            active_sessions=active_sessions,
+            student_profile=student_profile,
+            now_ts=now_ts,
+        )
+        if not ok_sess:
+            return False, session_id, matched_session, sess_msg
 
         interval = max(5, int(matched_session.get("qr_interval_seconds") or QR_VALIDITY_SECONDS))
         current_time = int(now_ts if now_ts is not None else time.time())
@@ -314,8 +410,12 @@ def decode_qr_from_image(image_file: Any) -> str:
     try:
         import cv2
 
-        file_bytes = np.asarray(bytearray(raw_bytes), dtype=np.uint8)
-        img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+        try:
+            pil_norm = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes))).convert("RGB")
+            img = cv2.cvtColor(np.array(pil_norm), cv2.COLOR_RGB2BGR)
+        except Exception:
+            file_bytes = np.asarray(bytearray(raw_bytes), dtype=np.uint8)
+            img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
         if img is not None:
             detector = cv2.QRCodeDetector()
             data, _, _ = detector.detectAndDecode(img)

@@ -561,6 +561,15 @@ def status_badge(status: str) -> str:
         return f'<span class="ae-metric-pill pill-green">{html_lib.escape(status.title())}</span>'
 
 
+def clear_attendance_verification_state(state=None):
+    """Clears all Stage 1/2/3 verification state keys on logout, user change, cancel, or completion."""
+    target = st.session_state if state is None else state
+    prefixes = ("wifi_res_", "qr_payload_", "qr_verified_", "face_attempts_", "live_frame1_", "receipt_")
+    for k in list(target.keys()):
+        if str(k).startswith(prefixes):
+            target.pop(k, None)
+
+
 def sidebar(role: str, name: str, user_email: str = ""):
     """Renders the AttendEase sidebar with navigation, profile info, and logout."""
     safe_name = html_lib.escape(str(name or "User"))
@@ -604,9 +613,11 @@ def sidebar(role: str, name: str, user_email: str = ""):
             except Exception:
                 pass
 
+            clear_attendance_verification_state()
             for key in [
                 "logged_in", "role", "user_id", "name", "email", "active_session",
                 "department", "branch", "academic_year", "semester", "section", "roll_no",
+                "_stu_portal_owner",
             ]:
                 st.session_state.pop(key, None)
 

@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 MODEL_VERSION = "sface_2021dec_yunet_2023mar"
 MODELS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "models")
@@ -66,10 +66,25 @@ def _get_recognizer() -> cv2.FaceRecognizerSF:
     return _recognizer_instance
 
 
+def _normalize_camera_bgr(arr: np.ndarray, max_dim: int = 1280) -> np.ndarray:
+    """Ensures 3-channel BGR uint8 format and scales oversized mobile shots proportionally."""
+    if arr.ndim == 2:
+        arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+    elif arr.shape[2] == 4:
+        arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+    h, w = arr.shape[:2]
+    longest = max(h, w)
+    if longest > max_dim:
+        scale = max_dim / float(longest)
+        arr = cv2.resize(arr, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA)
+    return arr
+
+
 def load_image_bgr(image_input: Any) -> Optional[np.ndarray]:
     """
     Converts camera buffer, uploaded file, bytes, path, PIL.Image, or ndarray
-    into an OpenCV BGR uint8 image without corrupting stream pointers.
+    into an EXIF-oriented, proportionally sized OpenCV BGR uint8 image without
+    corrupting stream pointers.
     """
     if image_input is None:
         return None
@@ -77,41 +92,118 @@ def load_image_bgr(image_input: Any) -> Optional[np.ndarray]:
         if isinstance(image_input, np.ndarray):
             arr = image_input.copy()
             if arr.ndim == 2:
-                return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+                return _normalize_camera_bgr(cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR))
             if arr.shape[2] == 4:
-                return cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
-            return arr
+                return _normalize_camera_bgr(cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR))
+            return _normalize_camera_bgr(arr)
 
         if isinstance(image_input, Image.Image):
-            rgb = np.array(image_input.convert("RGB"))
-            return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            pil_img = ImageOps.exif_transpose(image_input).convert("RGB")
+            return _normalize_camera_bgr(cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR))
 
+        raw_bytes: Optional[bytes] = None
         if isinstance(image_input, str):
             if not os.path.exists(image_input):
                 return None
-            return cv2.imread(image_input, cv2.IMREAD_COLOR)
-
-        if isinstance(image_input, (bytes, bytearray)):
-            buf = np.frombuffer(image_input, dtype=np.uint8)
-            return cv2.imdecode(buf, cv2.IMREAD_COLOR)
-
-        if hasattr(image_input, "read"):
+            with open(image_input, "rb") as f:
+                raw_bytes = f.read()
+        elif isinstance(image_input, (bytes, bytearray)):
+            raw_bytes = bytes(image_input)
+        elif hasattr(image_input, "read"):
             pos = image_input.tell() if hasattr(image_input, "tell") else None
             if hasattr(image_input, "seek"):
                 image_input.seek(0)
-            raw = image_input.read()
+            raw_bytes = image_input.read()
             if pos is not None and hasattr(image_input, "seek"):
                 image_input.seek(pos)
-            buf = np.frombuffer(raw, dtype=np.uint8)
-            return cv2.imdecode(buf, cv2.IMREAD_COLOR)
+
+        if not raw_bytes:
+            return None
+
+        try:
+            pil_norm = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes))).convert("RGB")
+            return _normalize_camera_bgr(cv2.cvtColor(np.array(pil_norm), cv2.COLOR_RGB2BGR))
+        except Exception:
+            buf = np.frombuffer(raw_bytes, dtype=np.uint8)
+            decoded = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+            return _normalize_camera_bgr(decoded) if decoded is not None else None
     except Exception:
         return None
-    return None
 
 
-def detect_faces(image_bgr: np.ndarray) -> List[Dict[str, Any]]:
+def enhance_low_light_face(image_bgr: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """
+    Automatically enhances dim indoor and unevenly lit facial frames before
+    YuNet detection and SFace embedding extraction, while preserving normal lighting
+    and rejecting pitch-dark unusable frames without hallucinating noise.
+    Pipeline (CIELAB L-channel only, avoiding color/skin distortion):
+      1. Detect pitch-dark unusable input (raw_mean_l < 6 and p95 < 16).
+      2. Skip enhancement on already well-lit scenes.
+      3. Apply edge-preserving bilateral denoising on dark L channel to suppress sensor noise.
+      4. Apply highlight-preserving adaptive gamma boost + local CLAHE shadow equalization.
+    """
+    if image_bgr is None or image_bgr.size == 0:
+        return image_bgr, {"mode": "invalid", "enhanced": False, "raw_mean_l": 0.0}
+
+    lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+
+    raw_mean_l = float(np.mean(l_ch))
+    raw_p95_l = float(np.percentile(l_ch, 95))
+    dark_ratio = float(np.mean(l_ch < 60))
+    bright_ratio = float(np.mean(l_ch > 215))
+
+    if raw_mean_l < 6.0 and raw_p95_l < 16.0:
+        return image_bgr, {
+            "mode": "unusable_dark",
+            "enhanced": False,
+            "raw_mean_l": round(raw_mean_l, 2),
+            "raw_p95_l": round(raw_p95_l, 2),
+        }
+
+    # Normal lighting: leave crisp original brightness untouched
+    if raw_mean_l >= 95.0 and dark_ratio < 0.30:
+        return image_bgr, {
+            "mode": "normal",
+            "enhanced": False,
+            "raw_mean_l": round(raw_mean_l, 2),
+            "post_mean_l": round(raw_mean_l, 2),
+        }
+
+    l_work = l_ch.copy()
+    is_dim = raw_mean_l < 85.0
+    if is_dim:
+        # Mild edge-preserving denoising before luminance stretch prevents amplifying grain
+        l_work = cv2.bilateralFilter(l_work, d=5, sigmaColor=20, sigmaSpace=20)
+        l_norm = l_work.astype(np.float32) / 255.0
+        gamma = max(0.45, min(0.90, math.log(0.46) / math.log(max(raw_mean_l / 255.0, 0.08))))
+        l_gamma = np.power(np.clip(l_norm, 0.0, 1.0), gamma)
+        # Highlight-preserving blend so already-bright lamps/windows don't overexpose
+        shadow_weight = 1.0 - 0.55 * (l_norm ** 2)
+        l_blended = l_norm * (1.0 - shadow_weight) + l_gamma * shadow_weight
+        l_work = np.clip(l_blended * 255.0, 0, 245).astype(np.uint8)
+
+    clip_limit = 2.2 if (is_dim and bright_ratio < 0.12) else 1.8
+    clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=(8, 8))
+    l_enh = clahe.apply(l_work)
+    # Guard against overexposure on bright highlights
+    l_enh = np.minimum(l_enh, 246).astype(np.uint8)
+
+    enhanced_bgr = cv2.cvtColor(cv2.merge([l_enh, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+    mode = "low_light_enhanced" if is_dim else "uneven_shadow_enhanced"
+    return enhanced_bgr, {
+        "mode": mode,
+        "enhanced": True,
+        "raw_mean_l": round(raw_mean_l, 2),
+        "post_mean_l": round(float(np.mean(l_enh)), 2),
+    }
+
+
+def detect_faces(image_bgr: np.ndarray, auto_enhance: bool = True) -> List[Dict[str, Any]]:
     """
     Detects faces and 5 facial landmarks using OpenCV YuNet.
+    If no face is found on dim input and `auto_enhance=True`, retries cleanly on
+    luminance-enhanced output (unless input is pitch-black unusable).
     Returns list of dicts containing raw YuNet row, bbox (x,y,w,h), score, and landmarks.
     """
     if image_bgr is None or image_bgr.size == 0:
@@ -123,6 +215,10 @@ def detect_faces(image_bgr: np.ndarray) -> List[Dict[str, Any]]:
 
     detector = _get_detector((w, h))
     _, raw_faces = detector.detect(image_bgr)
+    if (raw_faces is None or len(raw_faces) == 0) and auto_enhance:
+        enh_bgr, light_info = enhance_low_light_face(image_bgr)
+        if light_info.get("enhanced"):
+            _, raw_faces = detector.detect(enh_bgr)
     if raw_faces is None or len(raw_faces) == 0:
         return []
 
@@ -151,6 +247,8 @@ def assess_face_quality(
     image_bgr: np.ndarray,
     detection: Dict[str, Any],
     require_centered: bool = True,
+    raw_bgr: Optional[np.ndarray] = None,
+    lighting_info: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, Dict[str, float], str]:
     """
     Validates face visibility, positioning inside frame guide, lighting, sharpness,
@@ -172,23 +270,31 @@ def assess_face_quality(
     if (x2 - x1) < 30 or (y2 - y1) < 30:
         return False, {}, "Face region clipped at frame edge. Center your face in the guide."
 
+    # Guard raw ROI against utterly pitch-dark shadows even when background is slightly lit
+    if raw_bgr is not None and raw_bgr.shape[:2] == image_bgr.shape[:2]:
+        raw_gray_roi = cv2.cvtColor(raw_bgr[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+        if float(np.mean(raw_gray_roi)) < 8.5 and float(np.percentile(raw_gray_roi, 95)) < 22.0:
+            return False, {"raw_brightness": float(np.mean(raw_gray_roi))}, "Face is too dark for reliable recognition. Move toward better light and capture again."
+
     face_roi = image_bgr[y1:y2, x1:x2]
     gray_roi = cv2.cvtColor(face_roi, cv2.COLOR_BGR2GRAY)
 
-    # 1. Brightness & exposure check on face ROI
+    # 1. Brightness & exposure check on face ROI (post safe enhancement if dim)
     mean_brightness = float(np.mean(gray_roi))
     contrast_std = float(np.std(gray_roi))
-    if mean_brightness < 35.0:
-        return False, {"brightness": mean_brightness}, "Insufficient lighting on your face. Move toward a light source."
+    if mean_brightness < 30.0:
+        return False, {"brightness": mean_brightness}, "Insufficient lighting on your face. Move toward a light source and capture again."
     if mean_brightness > 238.0:
         return False, {"brightness": mean_brightness}, "Image is overexposed. Avoid harsh backlight."
-    if contrast_std < 12.0:
-        return False, {"contrast": contrast_std}, "Face details are washed out. Improve lighting contrast."
+    if contrast_std < 11.5:
+        return False, {"contrast": contrast_std}, "Face details are washed out or unclear. Improve lighting and capture again."
 
-    # 2. Sharpness / blur check via Laplacian variance
-    lap_var = float(cv2.Laplacian(gray_roi, cv2.CV_64F).var())
-    if lap_var < 18.0:
-        return False, {"sharpness": lap_var}, "Image is blurry. Hold your head steady and look at the camera."
+    # 2. Scale-invariant sharpness / blur check across desktop, iPhone & Android resolutions
+    roi_std = cv2.resize(gray_roi, (160, 160), interpolation=cv2.INTER_AREA)
+    lap_var = float(cv2.Laplacian(roi_std, cv2.CV_64F).var())
+    smooth_lap = float(cv2.Laplacian(cv2.GaussianBlur(roi_std, (3, 3), 0.7), cv2.CV_64F).var())
+    if lap_var < 16.0 or smooth_lap < 4.0:
+        return False, {"sharpness": lap_var, "smooth_sharpness": smooth_lap}, "Image is too blurry for reliable recognition. Hold steady in clearer lighting and capture again."
 
     # 3. Face size relative to viewport
     area_ratio = (bw * bh) / float(w * h)
@@ -265,38 +371,43 @@ def compute_cosine_similarity(emb_a: np.ndarray, emb_b: np.ndarray) -> float:
 def check_liveness_antispoof(
     frames_bgr: List[np.ndarray],
     detections: List[Dict[str, Any]],
+    raw_frames_bgr: Optional[List[np.ndarray]] = None,
 ) -> Tuple[bool, float, str]:
     """
     Performs anti-spoofing / liveness checks to reduce photo or screen-replay attacks:
-      1. Multi-frame micro-motion & landmark variation check (if >= 2 frames provided):
-         rejects identical static photo / frozen stream replays.
-      2. High-frequency moiré / screen pixel-grid energy ratio via 2D FFT.
-      3. Specular glare saturation & flat-texture edge checks inside face ROI.
+      1. Specular glare saturation & screen moire FFT checks run against RAW camera
+         frames when supplied so low-light enhancement never masks spoof artifacts.
+      2. Texture richness check runs on enhanced ROI while blocking flat spoofs.
+      3. Multi-frame micro-motion & landmark variation check rejects identical static replays.
     Returns (passed: bool, liveness_score: float [0..1], message: str).
     """
     if not frames_bgr or not detections:
         return False, 0.0, "No valid frames for liveness verification."
 
+    raw_list = raw_frames_bgr if (raw_frames_bgr and len(raw_frames_bgr) == len(frames_bgr)) else frames_bgr
     primary = frames_bgr[0]
+    raw_primary = raw_list[0]
     det = detections[0]
     h, w = primary.shape[:2]
     bx, by, bw, bh = det["bbox"]
     x1, y1 = max(0, bx), max(0, by)
     x2, y2 = min(w, bx + bw), min(h, by + bh)
     roi = primary[y1:y2, x1:x2]
-    if roi.size == 0:
+    raw_roi = raw_primary[y1:y2, x1:x2]
+    if roi.size == 0 or raw_roi.size == 0:
         return False, 0.0, "Invalid face region for liveness check."
 
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    raw_gray = cv2.cvtColor(raw_roi, cv2.COLOR_BGR2GRAY)
 
-    # 1. Specular glare / screen reflection check (over-saturated clipped pixel ratio)
-    glare_ratio = float(np.mean(gray >= 252))
+    # 1. Specular glare / screen reflection check on raw ROI
+    glare_ratio = float(np.mean(raw_gray >= 252))
     if glare_ratio > 0.18:
         return False, 0.22, "High screen glare or reflection detected. Present your live face without a screen."
 
-    # 2. High-frequency periodic grid / moiré artifact check via FFT spectrum
-    resized = cv2.resize(gray, (128, 128)).astype(np.float32)
-    f = np.fft.fft2(resized)
+    # 2. High-frequency periodic grid / moire artifact check via FFT spectrum on raw ROI
+    raw_resized = cv2.resize(raw_gray, (128, 128)).astype(np.float32)
+    f = np.fft.fft2(raw_resized)
     fshift = np.fft.fftshift(f)
     mag = np.log1p(np.abs(fshift))
     cy, cx = 64, 64
@@ -305,11 +416,11 @@ def check_liveness_antispoof(
     mid_band = float(np.mean(mag[(dist >= 8) & (dist <= 32)]))
     outer_high = float(np.mean(mag[dist >= 46]))
     hf_ratio = outer_high / (mid_band + 1e-6)
-    # Screen photos / strong pixel grids elevate extreme outer frequency bands abnormally
     if hf_ratio > 0.92:
         return False, 0.30, "Screen moire pattern suspected. Please use a live camera feed directly."
 
-    # 3. Local texture richness (Micro-LBP-like gradient dispersion; blocks flat drawings/masks)
+    # 3. Local texture richness on normalized ROI (blocks flat drawings/masks)
+    resized = cv2.resize(gray, (128, 128)).astype(np.float32)
     gx = cv2.Sobel(resized, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(resized, cv2.CV_32F, 0, 1, ksize=3)
     grad_mag = np.sqrt(gx * gx + gy * gy)
@@ -324,6 +435,10 @@ def check_liveness_antispoof(
         f1 = cv2.resize(cv2.cvtColor(frames_bgr[-1], cv2.COLOR_BGR2GRAY), (160, 120)).astype(np.float32)
         pixel_diff = float(np.mean(np.abs(f1 - f0)))
 
+        rf0 = cv2.resize(cv2.cvtColor(raw_list[0], cv2.COLOR_BGR2GRAY), (160, 120)).astype(np.float32)
+        rf1 = cv2.resize(cv2.cvtColor(raw_list[-1], cv2.COLOR_BGR2GRAY), (160, 120)).astype(np.float32)
+        raw_pixel_diff = float(np.mean(np.abs(rf1 - rf0)))
+
         lm0 = detections[0]["landmarks"]
         lm1 = detections[-1]["landmarks"]
         lm_shift = (
@@ -332,14 +447,14 @@ def check_liveness_antispoof(
         ) / 2.0
 
         # Exact identical frame (replay / static image injected twice)
-        if pixel_diff < 0.20 and lm_shift < 0.15:
+        if (pixel_diff < 0.20 or raw_pixel_diff < 0.05) and lm_shift < 0.15:
             return False, 0.15, "Static image replay detected. Subtle live movement between frames is required."
 
         # Completely swapped person/scene between frames
-        if pixel_diff > 65.0:
+        if pixel_diff > 70.0 and raw_pixel_diff > 65.0:
             return False, 0.20, "Excessive scene jump between liveness frames. Keep yourself in frame."
 
-        motion_score = min(1.0, 0.72 + min(0.28, pixel_diff / 30.0))
+        motion_score = min(1.0, 0.72 + min(0.28, max(pixel_diff, lm_shift * 2.5) / 30.0))
 
     # Combine normalized score
     texture_component = min(1.0, grad_std / 35.0)
@@ -411,13 +526,15 @@ def validate_enrollment_frame(
 ) -> Dict[str, Any]:
     """
     Validates one candidate enrollment frame:
-      - Ensures camera frame is readable
+      - Ensures camera frame is readable (EXIF-normalized for mobile captures)
+      - Rejects pitch-dark unusable frames before enhancement
+      - Enhances dim/uneven indoor lighting cleanly while preserving features
       - Detects faces via YuNet and enforces count == 1
       - Checks brightness, sharpness, sizing, centering, frontal alignment
       - Extracts normalized 128-D SFace embedding
     """
-    bgr = load_image_bgr(image_input)
-    if bgr is None:
+    raw_bgr = load_image_bgr(image_input)
+    if raw_bgr is None:
         return {
             "ok": False,
             "error_code": "INVALID_IMAGE",
@@ -427,17 +544,29 @@ def validate_enrollment_frame(
             "annotated_image": None,
         }
 
-    faces = detect_faces(bgr)
+    work_bgr, light_info = enhance_low_light_face(raw_bgr)
+    if light_info.get("mode") == "unusable_dark":
+        return {
+            "ok": False,
+            "error_code": "POOR_LIGHTING",
+            "message": "Image is too dark for reliable face recognition. Please move to better lighting and capture again.",
+            "face_count": 0,
+            "metrics": {"raw_brightness": light_info.get("raw_mean_l", 0.0)},
+            "embedding": None,
+            "annotated_image": draw_face_guide_overlay(raw_bgr, None, "TOO DARK - ADD LIGHT", passed=False),
+        }
+
+    faces = detect_faces(work_bgr, auto_enhance=False)
     face_count = len(faces)
 
     if face_count == 0:
         return {
             "ok": False,
             "error_code": "NO_FACE",
-            "message": "No face detected. Position your face clearly inside the guide with good lighting.",
+            "message": "No face detected. Position your face clearly inside the guide with better lighting and capture again.",
             "face_count": 0,
             "embedding": None,
-            "annotated_image": draw_face_guide_overlay(bgr, None, "NO FACE DETECTED", passed=False),
+            "annotated_image": draw_face_guide_overlay(work_bgr, None, "NO FACE DETECTED", passed=False),
         }
 
     if face_count > 1:
@@ -447,11 +576,13 @@ def validate_enrollment_frame(
             "message": f"Multiple faces detected ({face_count}). Only one student may be in the frame.",
             "face_count": face_count,
             "embedding": None,
-            "annotated_image": draw_face_guide_overlay(bgr, faces[0], f"{face_count} FACES DETECTED", passed=False),
+            "annotated_image": draw_face_guide_overlay(work_bgr, faces[0], f"{face_count} FACES DETECTED", passed=False),
         }
 
     det = faces[0]
-    q_ok, metrics, q_msg = assess_face_quality(bgr, det, require_centered=require_centered)
+    q_ok, metrics, q_msg = assess_face_quality(
+        work_bgr, det, require_centered=require_centered, raw_bgr=raw_bgr, lighting_info=light_info
+    )
     if not q_ok:
         return {
             "ok": False,
@@ -460,11 +591,11 @@ def validate_enrollment_frame(
             "face_count": 1,
             "metrics": metrics,
             "embedding": None,
-            "annotated_image": draw_face_guide_overlay(bgr, det, "ADJUST POSITION / LIGHT", passed=False),
+            "annotated_image": draw_face_guide_overlay(work_bgr, det, "ADJUST POSITION / LIGHT", passed=False),
         }
 
-    # Single-frame anti-spoof check
-    live_ok, live_score, live_msg = check_liveness_antispoof([bgr], [det])
+    # Single-frame anti-spoof check (uses raw_bgr for glare/moire alongside work_bgr)
+    live_ok, live_score, live_msg = check_liveness_antispoof([work_bgr], [det], raw_frames_bgr=[raw_bgr])
     if not live_ok:
         return {
             "ok": False,
@@ -474,10 +605,11 @@ def validate_enrollment_frame(
             "metrics": metrics,
             "liveness_score": live_score,
             "embedding": None,
-            "annotated_image": draw_face_guide_overlay(bgr, det, "LIVENESS CHECK FAILED", passed=False),
+            "annotated_image": draw_face_guide_overlay(work_bgr, det, "LIVENESS CHECK FAILED", passed=False),
         }
 
-    embedding = extract_face_embedding(bgr, det)
+    metrics["lighting_mode"] = light_info.get("mode", "normal")
+    embedding = extract_face_embedding(work_bgr, det)
     return {
         "ok": True,
         "error_code": None,
@@ -486,9 +618,10 @@ def validate_enrollment_frame(
         "metrics": metrics,
         "liveness_score": live_score,
         "embedding": embedding,
-        "bgr": bgr,
+        "bgr": work_bgr,
+        "raw_bgr": raw_bgr,
         "detection": det,
-        "annotated_image": draw_face_guide_overlay(bgr, det, f"FRAME OK (SCORE {det['score']:.2f})", passed=True),
+        "annotated_image": draw_face_guide_overlay(work_bgr, det, f"FRAME OK (SCORE {det['score']:.2f})", passed=True),
     }
 
 
@@ -512,9 +645,10 @@ def build_enrollment_template(
 
     # Multi-frame anti-spoof check if original BGR frames & detections are present
     bgrs = [r["bgr"] for r in valid_frames if "bgr" in r and "detection" in r]
+    raw_bgrs = [r.get("raw_bgr", r["bgr"]) for r in valid_frames if "bgr" in r and "detection" in r]
     dets = [r["detection"] for r in valid_frames if "bgr" in r and "detection" in r]
     if len(bgrs) >= 2:
-        live_ok, live_score, live_msg = check_liveness_antispoof(bgrs, dets)
+        live_ok, live_score, live_msg = check_liveness_antispoof(bgrs, dets, raw_frames_bgr=raw_bgrs)
         if not live_ok:
             return False, None, live_score, live_msg
 
@@ -593,12 +727,13 @@ def verify_live_face(
         }
 
     bgrs = []
+    raw_bgrs = []
     dets = []
     probe_embeddings = []
 
     for frame_in in probe_list:
-        bgr = load_image_bgr(frame_in)
-        if bgr is None:
+        raw_bgr = load_image_bgr(frame_in)
+        if raw_bgr is None:
             return {
                 "matched": False,
                 "similarity": 0.0,
@@ -611,7 +746,21 @@ def verify_live_face(
                 "annotated_image": None,
             }
 
-        faces = detect_faces(bgr)
+        work_bgr, light_info = enhance_low_light_face(raw_bgr)
+        if light_info.get("mode") == "unusable_dark":
+            return {
+                "matched": False,
+                "similarity": 0.0,
+                "threshold": threshold,
+                "liveness_passed": False,
+                "liveness_score": 0.0,
+                "face_count": 0,
+                "error_code": "POOR_LIGHTING",
+                "message": "Image is too dark for reliable recognition. Please improve lighting and capture again.",
+                "annotated_image": draw_face_guide_overlay(raw_bgr, None, "TOO DARK - ADD LIGHT", passed=False),
+            }
+
+        faces = detect_faces(work_bgr, auto_enhance=False)
         if len(faces) == 0:
             return {
                 "matched": False,
@@ -621,8 +770,8 @@ def verify_live_face(
                 "liveness_score": 0.0,
                 "face_count": 0,
                 "error_code": "NO_FACE",
-                "message": "No face detected in camera frame. Look directly at the camera.",
-                "annotated_image": draw_face_guide_overlay(bgr, None, "NO FACE DETECTED", passed=False),
+                "message": "No face detected in camera frame. Move into clearer lighting and look directly at the camera.",
+                "annotated_image": draw_face_guide_overlay(work_bgr, None, "NO FACE DETECTED", passed=False),
             }
         if len(faces) > 1:
             return {
@@ -634,11 +783,13 @@ def verify_live_face(
                 "face_count": len(faces),
                 "error_code": "MULTIPLE_FACES",
                 "message": f"Multiple faces detected ({len(faces)}). Only the authenticated student should appear.",
-                "annotated_image": draw_face_guide_overlay(bgr, faces[0], f"{len(faces)} FACES DETECTED", passed=False),
+                "annotated_image": draw_face_guide_overlay(work_bgr, faces[0], f"{len(faces)} FACES DETECTED", passed=False),
             }
 
         det = faces[0]
-        q_ok, _, q_msg = assess_face_quality(bgr, det, require_centered=require_centered)
+        q_ok, _, q_msg = assess_face_quality(
+            work_bgr, det, require_centered=require_centered, raw_bgr=raw_bgr, lighting_info=light_info
+        )
         if not q_ok:
             return {
                 "matched": False,
@@ -649,15 +800,16 @@ def verify_live_face(
                 "face_count": 1,
                 "error_code": "QUALITY_FAILED",
                 "message": q_msg,
-                "annotated_image": draw_face_guide_overlay(bgr, det, "QUALITY CHECK FAILED", passed=False),
+                "annotated_image": draw_face_guide_overlay(work_bgr, det, "QUALITY CHECK FAILED", passed=False),
             }
 
-        bgrs.append(bgr)
+        bgrs.append(work_bgr)
+        raw_bgrs.append(raw_bgr)
         dets.append(det)
-        probe_embeddings.append(extract_face_embedding(bgr, det))
+        probe_embeddings.append(extract_face_embedding(work_bgr, det))
 
-    # Anti-spoofing / liveness check
-    live_ok, live_score, live_msg = check_liveness_antispoof(bgrs, dets)
+    # Anti-spoofing / liveness check (preserving raw frame glare, moire, and motion verification)
+    live_ok, live_score, live_msg = check_liveness_antispoof(bgrs, dets, raw_frames_bgr=raw_bgrs)
     if not live_ok:
         return {
             "matched": False,
