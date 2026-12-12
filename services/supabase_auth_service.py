@@ -893,22 +893,41 @@ def get_own_encrypted_face_embedding_supabase(session_state: Any, is_default_db:
     return None
 
 
+
 def sync_admin_faculty_status_supabase(
     session_state: Any,
     faculty_id: str,
     new_status: str,
     is_default_db: bool = True,
 ) -> Optional[bool]:
+    """Updates faculty approval in Supabase and confirms that a row was updated."""
     if not is_supabase_enabled(is_default_db=is_default_db):
         return None
-    client = restore_supabase_session(session_state, is_default_db=is_default_db) if session_state else create_supabase_client()
+
+    client = (
+        restore_supabase_session(session_state, is_default_db=is_default_db)
+        if session_state
+        else create_supabase_client()
+    )
+
     if client is None:
-        return None
-    try:
-        client.table("faculty").update({"approval_status": new_status}).eq("id", faculty_id).execute()
-        return True
-    except Exception:
         return False
+
+    try:
+        response = (
+            client.table("faculty")
+            .update({"approval_status": new_status})
+            .eq("id", faculty_id)
+            .execute()
+        )
+
+        updated_rows = getattr(response, "data", None) or []
+        return any(str(row.get("id")) == str(faculty_id) for row in updated_rows)
+
+    except Exception as exc:
+        print(f"Faculty approval sync failed: {exc}")
+        return False
+
 
 
 def sync_admin_assignment_status_supabase(

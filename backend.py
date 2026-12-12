@@ -3022,28 +3022,58 @@ def get_all_faculty_with_assignments(status_filter: Optional[str] = None) -> Lis
     return fac_list
 
 
-def admin_set_faculty_status(actor_role: str, faculty_id: str, new_status: str) -> Tuple[bool, str]:
-    """Server-side guarded: only Admin may approve or reject faculty accounts."""
+def admin_set_faculty_status(
+    actor_role: str,
+    faculty_id: str,
+    new_status: str
+) -> Tuple[bool, str]:
+
     if actor_role != "admin":
-        return False, "Security Violation: Only an administrator can approve or reject faculty accounts."
+        return False, "Only an administrator can approve or reject faculty accounts."
+
     status_up = new_status.strip().upper()
+
     if status_up not in ("APPROVED", "REJECTED", "PENDING"):
         return False, "Invalid approval status."
 
+    if is_supabase_active():
+        try:
+            synced = supabase_auth_service.sync_admin_faculty_status_supabase(
+                getattr(st, "session_state", None),
+                faculty_id,
+                status_up,
+                is_default_db=(DB_PATH == _DEFAULT_DB_PATH),
+            )
+
+            if synced is not True:
+                return False, (
+                    "Supabase approval update failed. Check admin permissions "
+                    "and faculty record ID."
+                )
+
+        except Exception as exc:
+            return False, f"Supabase approval failed: {exc}"
+
     conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("UPDATE faculty SET approval_status = ? WHERE id = ?", (status_up, faculty_id))
-    affected = cur.rowcount
-    conn.commit()
-    conn.close()
+
     try:
-        supabase_auth_service.sync_admin_faculty_status_supabase(
-            getattr(st, "session_state", None), faculty_id, status_up, is_default_db=(DB_PATH == _DEFAULT_DB_PATH)
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE faculty SET approval_status = ? WHERE id = ?",
+            (status_up, faculty_id),
         )
-    except Exception:
-        pass
-    if not affected:
-        return False, "Faculty account not found."
+
+        affected = cur.rowcount
+
+        if not affected and not is_supabase_active():
+            conn.rollback()
+            return False, "Faculty account not found."
+
+        conn.commit()
+
+    finally:
+        conn.close()
+
     return True, f"Faculty account marked as {status_up}."
 
 
