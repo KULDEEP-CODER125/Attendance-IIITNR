@@ -35,6 +35,7 @@ if st.session_state.get("role") != "admin":
 actor_role = st.session_state.get("role")
 name = st.session_state.get("name", "University Administrator")
 email = st.session_state.get("email", "admin@university.edu")
+backend.restore_supabase_session(st.session_state)
 
 sidebar("admin", name, email)
 

@@ -31,6 +31,7 @@ user_id = st.session_state.get("user_id")
 name = st.session_state.get("name", "Student")
 email = st.session_state.get("email", "")
 roll_no = st.session_state.get("roll_no", "")
+backend.restore_supabase_session(st.session_state)
 
 sidebar("student", name, email)
 
@@ -52,6 +53,12 @@ required_frames = face_service.REQUIRED_ENROLLMENT_FRAMES
 
 if st.session_state.get("face_enroll_success_msg"):
     st.success(st.session_state.pop("face_enroll_success_msg"))
+if "face_delete_feedback" in st.session_state:
+    ok_df, msg_df = st.session_state.pop("face_delete_feedback")
+    if ok_df:
+        st.warning(msg_df)
+    else:
+        st.error(msg_df)
 
 col_left, col_right = st.columns([1.25, 1], gap="large")
 
@@ -160,7 +167,7 @@ with col_left:
                             student_id=user_id,
                             template_embedding=template_vec,
                             sample_count=len(captured_frames),
-                            consent_granted=True,
+                            consent_granted=bool(consent_checked),
                         )
                         if saved:
                             # Purge raw temporary frame objects from memory immediately
@@ -210,8 +217,5 @@ with col_right:
         if st.button("Request Deletion of Biometric Data", use_container_width=True):
             ok_d, d_msg = backend.delete_student_biometric_data(user_id)
             st.session_state[frames_key] = []
-            if ok_d:
-                st.warning(d_msg)
-                st.rerun()
-            else:
-                st.info(d_msg)
+            st.session_state["face_delete_feedback"] = (ok_d, d_msg)
+            st.rerun()

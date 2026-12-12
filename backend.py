@@ -28,8 +28,19 @@ import services.curriculum_data as curriculum_data
 import services.face_service as face_service
 import services.network_service as network_service
 import services.qr_service as qr_service
+import services.supabase_auth_service as supabase_auth_service
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "attendance.db")
+_DEFAULT_DB_PATH = os.path.join(os.path.dirname(__file__), "attendance.db")
+DB_PATH = _DEFAULT_DB_PATH
+_DEMO_SEED_EMAILS = {
+    "alex.rivera@university.edu",
+    "maya.chen@university.edu",
+    "devin.c@university.edu",
+    "amina.z@university.edu",
+    "lucas.r@university.edu",
+    "m.vance@university.edu",
+    "admin@university.edu",
+}
 
 ACADEMIC_YEARS = ["1st Year", "2nd Year", "3rd Year", "4th Year"]
 BRANCHES = ["CSE", "ECE", "DSAI"]
@@ -809,30 +820,202 @@ init_database()
 
 # ---------------- SUPABASE CLIENT HELPERS ----------------
 
+def is_supabase_active() -> bool:
+    """True when Supabase Auth/DB should be used (configured for main DB or mocked in tests)."""
+    return supabase_auth_service.is_supabase_enabled(is_default_db=(DB_PATH == _DEFAULT_DB_PATH))
+
+
 def get_supabase_client():
     """Initializes and returns the Supabase client safely if configured."""
-    try:
-        from supabase import create_client
-        if "SUPABASE_URL" in st.secrets and "SUPABASE_KEY" in st.secrets:
-            url = str(st.secrets["SUPABASE_URL"]).strip()
-            key = str(st.secrets["SUPABASE_KEY"]).strip()
-            if url and key and "YOUR_" not in key and "YOUR_" not in url:
-                return create_client(url, key)
-    except Exception:
-        pass
-    return None
-
-
-def _try_supabase_auth_signup(email: str, password: str, metadata: dict) -> Optional[str]:
-    client = get_supabase_client()
-    if client is None:
+    if not is_supabase_active():
         return None
+    return supabase_auth_service.create_supabase_client()
+
+
+def restore_supabase_session(session_state=None):
+    """Restores or refreshes an authenticated Supabase client on Streamlit reruns."""
+    target = session_state
+    if target is None:
+        try:
+            target = st.session_state
+        except Exception:
+            return None
+    return supabase_auth_service.restore_supabase_session(
+        target,
+        is_default_db=(DB_PATH == _DEFAULT_DB_PATH),
+    )
+
+
+def _upsert_local_student_cache(profile: Dict[str, Any]) -> None:
+    """Mirrors Supabase-authenticated student metadata into local SQLite (never stores plaintext password)."""
+    sid = str(profile.get("id") or "")
+    email_clean = str(profile.get("email") or "").strip().lower()
+    if not sid or not email_clean:
+        return
+    name_clean = str(profile.get("full_name") or profile.get("name") or "Student").strip()
+    roll_clean = str(profile.get("roll_number") or profile.get("roll_no") or "").strip().upper()
+    branch_clean = normalize_branch(profile.get("branch") or profile.get("department") or "CSE")
+    sem_clean = str(profile.get("semester") or "5").strip()
+    if sem_clean not in SEMESTER_TO_YEAR:
+        sem_clean = "5"
+    yr_raw = profile.get("academic_year")
+    acad_year = yr_raw if yr_raw in ACADEMIC_YEARS and sem_clean in YEAR_TO_SEMESTERS[yr_raw] else SEMESTER_TO_YEAR[sem_clean]
+    sec_clean = (normalize_section(profile.get("section")) or "A").upper()
+    phone_clean = str(profile.get("phone") or "").strip()
+    cur_ver = str(profile.get("curriculum_version") or curriculum_data.CURRICULUM_VERSION)
+    minor_clean = profile.get("selected_minor_stream")
+    auth_uid = str(profile.get("auth_user_id") or sid)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    _, local_cid, _ = get_or_create_academic_class(acad_year, branch_clean, sem_clean)
+    conn = get_db_connection()
     try:
-        res = client.auth.sign_up({"email": email, "password": password, "options": {"data": metadata}})
-        if getattr(res, "user", None) and getattr(res.user, "id", None):
-            return str(res.user.id)
-    except Exception:
-        pass
+        cur = conn.cursor()
+        # Keep non-loginable marker for Supabase-managed passwords
+        cur.execute("""
+        INSERT INTO users (id, name, email, password_hash, role, department, roll_no, created_at)
+        VALUES (?, ?, ?, '__SUPABASE_AUTH_MANAGED__', 'student', ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            email = excluded.email,
+            department = excluded.department,
+            roll_no = excluded.roll_no
+        """, (sid, name_clean, email_clean, branch_clean, roll_clean, now_iso))
+
+        cur.execute("""
+        INSERT INTO students (
+            id, name, roll_no, email, overall_pct, photo_path,
+            auth_user_id, full_name, roll_number, phone, department, branch,
+            academic_year, semester, section, curriculum_version, selected_minor_stream, created_at
+        ) VALUES (?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            roll_no = excluded.roll_no,
+            email = excluded.email,
+            auth_user_id = excluded.auth_user_id,
+            full_name = excluded.full_name,
+            roll_number = excluded.roll_number,
+            phone = excluded.phone,
+            department = excluded.department,
+            branch = excluded.branch,
+            academic_year = excluded.academic_year,
+            semester = excluded.semester,
+            section = excluded.section,
+            curriculum_version = excluded.curriculum_version,
+            selected_minor_stream = excluded.selected_minor_stream
+        """, (
+            sid, name_clean, roll_clean, email_clean,
+            auth_uid, name_clean, roll_clean, phone_clean, branch_clean, branch_clean,
+            acad_year, sem_clean, sec_clean, cur_ver, minor_clean, now_iso,
+        ))
+        if local_cid:
+            cur.execute("DELETE FROM student_enrollments WHERE student_id = ? AND academic_class_id != ?", (sid, local_cid))
+            cur.execute("""
+            INSERT INTO student_enrollments (id, student_id, academic_class_id, section, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(student_id, academic_class_id) DO UPDATE SET section = excluded.section
+            """, (f"enr_{sid}_{local_cid}", sid, local_cid, sec_clean, now_iso))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _upsert_local_faculty_cache(profile: Dict[str, Any]) -> None:
+    """Mirrors Supabase-authenticated faculty metadata and assignments into local SQLite."""
+    fid = str(profile.get("id") or "")
+    email_clean = str(profile.get("email") or "").strip().lower()
+    if not fid or not email_clean:
+        return
+    name_clean = str(profile.get("full_name") or profile.get("name") or "Faculty").strip()
+    emp_clean = str(profile.get("employee_id") or "").strip().upper()
+    dept_clean = str(profile.get("department") or "CSE").strip()
+    phone_clean = str(profile.get("phone") or "").strip()
+    status_clean = str(profile.get("approval_status") or "PENDING").strip().upper()
+    auth_uid = str(profile.get("auth_user_id") or fid)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+        INSERT INTO users (id, name, email, password_hash, role, department, roll_no, created_at)
+        VALUES (?, ?, ?, '__SUPABASE_AUTH_MANAGED__', 'faculty', ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            email = excluded.email,
+            department = excluded.department,
+            roll_no = excluded.roll_no
+        """, (fid, name_clean, email_clean, dept_clean, emp_clean, now_iso))
+
+        cur.execute("""
+        INSERT INTO faculty (
+            id, auth_user_id, full_name, employee_id, email, phone, department, approval_status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            auth_user_id = excluded.auth_user_id,
+            full_name = excluded.full_name,
+            employee_id = excluded.employee_id,
+            email = excluded.email,
+            phone = excluded.phone,
+            department = excluded.department,
+            approval_status = excluded.approval_status
+        """, (fid, auth_uid, name_clean, emp_clean, email_clean, phone_clean, dept_clean, status_clean, now_iso))
+
+        for a in (profile.get("assignments") or []):
+            sub_id = a.get("subject_id")
+            if not sub_id:
+                continue
+            yr = a.get("academic_year")
+            br = a.get("branch")
+            sem = str(a.get("semester") or "")
+            local_cid = None
+            if yr in ACADEMIC_YEARS and sem in YEAR_TO_SEMESTERS.get(yr, []):
+                ok_c, resolved_cid, _ = get_or_create_academic_class(yr, br or dept_clean, sem)
+                if ok_c:
+                    local_cid = resolved_cid
+            if not local_cid:
+                cur.execute("SELECT academic_class_id FROM subjects WHERE id = ?", (sub_id,))
+                sr = cur.fetchone()
+                if sr:
+                    local_cid = sr["academic_class_id"]
+            if not local_cid:
+                continue
+            fs_id = str(a.get("id") or f"fs_{uuid.uuid4().hex[:10]}")
+            sec_val = normalize_section(a.get("section"))
+            asg_stat = str(a.get("approval_status") or "PENDING").strip().upper()
+            cur.execute("""
+            INSERT INTO faculty_subjects (id, faculty_id, subject_id, academic_class_id, section, approval_status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                approval_status = excluded.approval_status,
+                section = excluded.section
+            """, (fs_id, fid, sub_id, local_cid, sec_val, asg_stat, a.get("created_at") or now_iso))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def check_faculty_registration_duplicates(email: str, employee_id: str) -> Optional[str]:
+    """Checks both Supabase (if active) and local DB for duplicate faculty email or Employee ID."""
+    email_clean = (email or "").strip().lower()
+    emp_clean = (employee_id or "").strip().upper()
+    if is_supabase_active():
+        client = get_supabase_client()
+        if client is not None:
+            rem_err = supabase_auth_service.check_remote_faculty_uniqueness(client, email_clean, emp_clean)
+            if rem_err:
+                return rem_err
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT id FROM users WHERE lower(email) = ?", (email_clean,))
+        if cur.fetchone():
+            return "A user account with this Faculty Email already exists."
+        cur.execute("SELECT id FROM faculty WHERE lower(employee_id) = ?", (emp_clean.lower(),))
+        if cur.fetchone():
+            return f"Employee ID '{emp_clean}' is already registered."
+    finally:
+        conn.close()
     return None
 
 
@@ -1534,12 +1717,46 @@ def register_student(
         return False, None, c_msg
 
     pwd_hash = crypto_service.hash_password(password)
-    supa_uid = _try_supabase_auth_signup(
-        email_clean, password, {"full_name": name_clean, "roll_number": roll_clean, "role": "student"}
-    )
-    student_id = f"stu_{uuid.uuid4().hex[:10]}"
-    auth_user_id = supa_uid or student_id
     now_iso = datetime.now(timezone.utc).isoformat()
+
+    if is_supabase_active():
+        conn.close()
+        ok_sb, sb_profile, sb_msg = supabase_auth_service.register_student_supabase(
+            full_name=name_clean,
+            roll_number=roll_clean,
+            email=email_clean,
+            phone=phone_clean,
+            department=branch_clean,
+            branch=branch_clean,
+            academic_year=acad_year,
+            semester=sem_clean,
+            section=section_clean,
+            password=password,
+            curriculum_version=curriculum_data.CURRICULUM_VERSION,
+            selected_minor_stream=minor_clean,
+        )
+        if not ok_sb or not sb_profile:
+            return False, None, sb_msg
+
+        student_id = sb_profile["id"]
+        auth_user_id = sb_profile["auth_user_id"]
+        _upsert_local_student_cache(sb_profile)
+        sync_res = sync_student_curriculum_subjects(student_id)
+        if selected_subject_ids:
+            add_student_subjects_incremental(student_id, selected_subject_ids)
+
+        return True, {
+            **sb_profile,
+            "academic_class_id": sb_profile.get("academic_class_id") or class_id,
+            "synced_subjects_count": max(
+                int(sb_profile.get("synced_subjects_count") or 0),
+                int(sync_res.get("total_compulsory_enrolled") or 0),
+            ),
+            "face_enrolled": False,
+        }, sb_msg
+
+    student_id = f"stu_{uuid.uuid4().hex[:10]}"
+    auth_user_id = student_id
 
     try:
         cur.execute("""
@@ -2528,12 +2745,34 @@ def register_faculty_with_assignments(
         return False, None, f"Employee ID '{emp_clean}' is already registered. Employee IDs must be unique."
 
     pwd_hash = crypto_service.hash_password(password)
-    supa_uid = _try_supabase_auth_signup(
-        email_clean, password, {"full_name": name_clean, "employee_id": emp_clean, "role": "faculty"}
-    )
-    faculty_id = f"fac_{uuid.uuid4().hex[:10]}"
-    auth_user_id = supa_uid or faculty_id
     now_iso = datetime.now(timezone.utc).isoformat()
+
+    if is_supabase_active():
+        conn.close()
+        ok_sb, sb_fac, sb_msg = supabase_auth_service.register_faculty_supabase(
+            full_name=name_clean,
+            email=email_clean,
+            employee_id=emp_clean,
+            phone=phone_clean,
+            department=dept_clean,
+            password=password,
+            assignments=validated_assigns,
+        )
+        if not ok_sb or not sb_fac:
+            return False, None, sb_msg
+
+        saved_assigns = sb_fac.get("saved_assignments") or []
+        if not saved_assigns:
+            saved_assigns = [
+                {**a, "id": f"fs_{uuid.uuid4().hex[:10]}", "faculty_id": sb_fac["id"], "approval_status": "PENDING"}
+                for a in validated_assigns
+            ]
+        _upsert_local_faculty_cache({**sb_fac, "assignments": saved_assigns})
+        sb_fac.pop("saved_assignments", None)
+        return True, sb_fac, sb_msg
+
+    faculty_id = f"fac_{uuid.uuid4().hex[:10]}"
+    auth_user_id = faculty_id
 
     try:
         cur.execute("""
@@ -2642,11 +2881,40 @@ def register_user(name: str, email: str, password: str, role: str, department: s
 
 
 def authenticate_user(email: str, password: str) -> tuple:
-    """Authenticates student, faculty, or admin with PBKDF2 verification and hydrates role metadata."""
+    """
+    Authenticates student, faculty, or admin.
+    When Supabase is active, calls `sign_in_with_password` (never creating accounts)
+    and hydrates the persisted profile from Supabase PostgreSQL into the session.
+    """
+    email_clean = (email or "").strip().lower()
+    if not email_clean or not password:
+        return False, None, "Please enter your email address and password."
+
+    if is_supabase_active():
+        ok_sb, sb_user, sb_msg, failure_kind = supabase_auth_service.authenticate_with_supabase(email_clean, password)
+        if ok_sb and sb_user:
+            role = sb_user.get("role")
+            if role == "student":
+                _upsert_local_student_cache(sb_user)
+                sync_student_curriculum_subjects(sb_user["id"])
+                local_prof = get_student_profile(sb_user["id"])
+                sb_user["academic_class_id"] = local_prof.get("academic_class_id") or sb_user.get("academic_class_id")
+                sb_user["face_enrolled"] = bool(sb_user.get("face_enrolled") or local_prof.get("face_enrolled"))
+            elif role == "faculty":
+                _upsert_local_faculty_cache(sb_user)
+            return True, sb_user, sb_msg
+
+        # Report connection, unconfirmed email, or missing-profile failures directly
+        if failure_kind in ("CONNECTION_ERROR", "EMAIL_NOT_CONFIRMED", "MISSING_PROFILE", "AUTH_ERROR"):
+            return False, None, sb_msg
+
+        # Only built-in seeded demo accounts may fall back to local PBKDF2 when Supabase doesn't store demos
+        if email_clean not in _DEMO_SEED_EMAILS:
+            return False, None, "Invalid email or password. Please verify your credentials."
+
     conn = get_db_connection()
     cur = conn.cursor()
 
-    email_clean = email.strip().lower()
     cur.execute("SELECT * FROM users WHERE lower(email) = ?", (email_clean,))
     row = cur.fetchone()
 
@@ -2659,7 +2927,6 @@ def authenticate_user(email: str, password: str) -> tuple:
 
     if user_data.get("role") == "student":
         conn.close()
-        sync_student_curriculum_subjects(user_data["id"])
         conn = get_db_connection()
         cur = conn.cursor()
         cur.execute("""
@@ -2669,32 +2936,48 @@ def authenticate_user(email: str, password: str) -> tuple:
         WHERE s.id = ? OR lower(s.email) = ?
         """, (user_data["id"], email_clean))
         srow = cur.fetchone()
-        if srow:
-            sd = dict(srow)
-            user_data["roll_no"] = sd.get("roll_number") or sd.get("roll_no") or ""
-            user_data["roll_number"] = user_data["roll_no"]
-            user_data["branch"] = sd.get("branch", "CSE")
-            user_data["academic_year"] = sd.get("academic_year", "3rd Year")
-            user_data["semester"] = sd.get("semester", "5")
-            user_data["section"] = sd.get("section", "A")
-            user_data["academic_class_id"] = sd.get("academic_class_id")
-            user_data["phone"] = sd.get("phone", "")
-            user_data["curriculum_version"] = sd.get("curriculum_version") or curriculum_data.CURRICULUM_VERSION
-            user_data["selected_minor_stream"] = sd.get("selected_minor_stream")
+        if not srow:
+            conn.close()
+            return False, None, "Student profile was not found. Please complete registration or contact Administrator."
+        sd = dict(srow)
+        conn.close()
+        sync_student_curriculum_subjects(sd["id"])
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+        SELECT s.*, se.academic_class_id
+        FROM students s
+        LEFT JOIN student_enrollments se ON s.id = se.student_id
+        WHERE s.id = ?
+        """, (sd["id"],))
+        srow = cur.fetchone() or srow
+        sd = dict(srow)
+        user_data["id"] = sd["id"]
+        user_data["roll_no"] = sd.get("roll_number") or sd.get("roll_no") or ""
+        user_data["roll_number"] = user_data["roll_no"]
+        user_data["branch"] = sd.get("branch", "CSE")
+        user_data["academic_year"] = sd.get("academic_year", "3rd Year")
+        user_data["semester"] = sd.get("semester", "5")
+        user_data["section"] = sd.get("section", "A")
+        user_data["academic_class_id"] = sd.get("academic_class_id")
+        user_data["phone"] = sd.get("phone", "")
+        user_data["curriculum_version"] = sd.get("curriculum_version") or curriculum_data.CURRICULUM_VERSION
+        user_data["selected_minor_stream"] = sd.get("selected_minor_stream")
         cur.execute("SELECT consent_status FROM face_profiles WHERE student_id = ? AND consent_status = 'granted'", (user_data["id"],))
         user_data["face_enrolled"] = cur.fetchone() is not None
 
     elif user_data.get("role") == "faculty":
         cur.execute("SELECT * FROM faculty WHERE id = ? OR lower(email) = ?", (user_data["id"], email_clean))
         frow = cur.fetchone()
-        if frow:
-            fd = dict(frow)
-            user_data["employee_id"] = fd.get("employee_id", "")
-            user_data["approval_status"] = fd.get("approval_status", "PENDING")
-            user_data["phone"] = fd.get("phone", "")
-            user_data["department"] = fd.get("department", user_data.get("department", "CSE"))
-        else:
-            user_data["approval_status"] = "PENDING"
+        if not frow:
+            conn.close()
+            return False, None, "Faculty profile was not found. Please complete faculty registration or contact Administrator."
+        fd = dict(frow)
+        user_data["id"] = fd["id"]
+        user_data["employee_id"] = fd.get("employee_id", "")
+        user_data["approval_status"] = fd.get("approval_status", "PENDING")
+        user_data["phone"] = fd.get("phone", "")
+        user_data["department"] = fd.get("department", user_data.get("department", "CSE"))
 
     conn.close()
     return True, user_data, f"Welcome back, {user_data['name']}!"
@@ -2703,6 +2986,17 @@ def authenticate_user(email: str, password: str) -> tuple:
 # ---------------- ADMIN APPROVAL SYSTEM (ROLE-GUARDED) ----------------
 
 def get_all_faculty_with_assignments(status_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+    if is_supabase_active():
+        try:
+            remote_facs = supabase_auth_service.fetch_all_faculty_directory_supabase(
+                getattr(st, "session_state", None),
+                is_default_db=(DB_PATH == _DEFAULT_DB_PATH),
+            )
+            if remote_facs:
+                for rf in remote_facs:
+                    _upsert_local_faculty_cache(rf)
+        except Exception:
+            pass
     conn = get_db_connection()
     cur = conn.cursor()
     if status_filter:
@@ -2742,6 +3036,12 @@ def admin_set_faculty_status(actor_role: str, faculty_id: str, new_status: str) 
     affected = cur.rowcount
     conn.commit()
     conn.close()
+    try:
+        supabase_auth_service.sync_admin_faculty_status_supabase(
+            getattr(st, "session_state", None), faculty_id, status_up, is_default_db=(DB_PATH == _DEFAULT_DB_PATH)
+        )
+    except Exception:
+        pass
     if not affected:
         return False, "Faculty account not found."
     return True, f"Faculty account marked as {status_up}."
@@ -2761,6 +3061,12 @@ def admin_set_assignment_status(actor_role: str, assignment_id: str, new_status:
     affected = cur.rowcount
     conn.commit()
     conn.close()
+    try:
+        supabase_auth_service.sync_admin_assignment_status_supabase(
+            getattr(st, "session_state", None), assignment_id, status_up, is_default_db=(DB_PATH == _DEFAULT_DB_PATH)
+        )
+    except Exception:
+        pass
     if not affected:
         return False, "Teaching assignment not found."
     return True, f"Assignment marked as {status_up}."
@@ -2821,8 +3127,10 @@ def get_faculty_profile(faculty_id: str) -> Dict[str, Any]:
     row = cur.fetchone()
     conn.close()
     if row:
-        return dict(row)
-    return {"id": faculty_id, "full_name": "Faculty", "approval_status": "PENDING"}
+        d = dict(row)
+        d["found"] = True
+        return d
+    return {"id": faculty_id, "found": False, "full_name": "Faculty", "approval_status": "PENDING"}
 
 
 def student_enrolled_in_official_subject(student_id: str, subject_id: str, academic_class_id: Optional[str] = None) -> bool:
@@ -3064,41 +3372,65 @@ def enroll_student_face(
     student_id: str,
     template_embedding: np.ndarray,
     sample_count: int = 3,
-    consent_granted: bool = True,
+    consent_granted: bool = False,
     model_version: str = face_service.MODEL_VERSION,
 ) -> Tuple[bool, str]:
-    if not consent_granted:
+    if consent_granted is not True:
         return False, "Explicit biometric consent is required before enrolling facial data."
     if template_embedding is None:
         return False, "Valid face template embedding is required."
 
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("SELECT id FROM students WHERE id = ?", (student_id,))
-    if not cur.fetchone():
-        conn.close()
+    cur.execute("SELECT id, email FROM students WHERE id = ?", (student_id,))
+    stu_row = cur.fetchone()
+    conn.close()
+    if not stu_row:
         return False, "Student profile not found."
 
+    stu_email = str(stu_row["email"] or "").strip().lower()
     encrypted_blob = crypto_service.encrypt_embedding(template_embedding)
+
+    # When Supabase is active for non-demo accounts, confirm remote sync BEFORE modifying local face_profiles
+    if is_supabase_active() and stu_email not in _DEMO_SEED_EMAILS:
+        sess_state = getattr(st, "session_state", None)
+        ok_sb, sb_msg = supabase_auth_service.sync_face_profile_supabase(
+            sess_state,
+            encrypted_blob,
+            model_version,
+            int(sample_count),
+            consent_granted=True,
+            is_default_db=(DB_PATH == _DEFAULT_DB_PATH),
+        )
+        if ok_sb is not True:
+            return False, (
+                f"Face enrollment was NOT completed because Supabase cloud synchronization failed ({sb_msg}). "
+                "Existing biometric data was left unchanged. Please try again."
+            )
+
     now_iso = datetime.now(timezone.utc).isoformat()
     fp_id = f"fp_{uuid.uuid4().hex[:10]}"
 
-    cur.execute("""
-    INSERT INTO face_profiles (
-        id, student_id, face_embedding, model_version, sample_count,
-        enrolled_at, consent_status, consent_timestamp, deletion_requested_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 'granted', ?, NULL)
-    ON CONFLICT(student_id) DO UPDATE SET
-        face_embedding = excluded.face_embedding,
-        model_version = excluded.model_version,
-        sample_count = excluded.sample_count,
-        enrolled_at = excluded.enrolled_at,
-        consent_status = 'granted',
-        consent_timestamp = excluded.consent_timestamp,
-        deletion_requested_at = NULL
-    """, (fp_id, student_id, encrypted_blob, model_version, int(sample_count), now_iso, now_iso))
-    conn.commit()
-    conn.close()
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+        INSERT INTO face_profiles (
+            id, student_id, face_embedding, model_version, sample_count,
+            enrolled_at, consent_status, consent_timestamp, deletion_requested_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'granted', ?, NULL)
+        ON CONFLICT(student_id) DO UPDATE SET
+            face_embedding = excluded.face_embedding,
+            model_version = excluded.model_version,
+            sample_count = excluded.sample_count,
+            enrolled_at = excluded.enrolled_at,
+            consent_status = 'granted',
+            consent_timestamp = excluded.consent_timestamp,
+            deletion_requested_at = NULL
+        """, (fp_id, student_id, encrypted_blob, model_version, int(sample_count), now_iso, now_iso))
+        conn.commit()
+    finally:
+        conn.close()
     return True, "Face Registration Successful!"
 
 
@@ -3111,29 +3443,83 @@ def get_face_enrollment_status(student_id: str) -> Dict[str, Any]:
     """, (student_id,))
     row = cur.fetchone()
     conn.close()
-    if not row:
-        return {"enrolled": False, "consent_status": "not_enrolled", "model_version": None, "sample_count": 0, "enrolled_at": None, "deletion_requested_at": None}
-    d = dict(row)
-    d["enrolled"] = (d.get("consent_status") == "granted")
-    return d
+    if row:
+        d = dict(row)
+        d["enrolled"] = (d.get("consent_status") == "granted")
+        return d
+
+    # If restarted/fresh container cleared local SQLite, check authenticated Supabase profile RPC
+    try:
+        sess_state = getattr(st, "session_state", None)
+        if sess_state and str(sess_state.get("user_id") or "") == str(student_id):
+            remote = supabase_auth_service.get_face_status_supabase(
+                sess_state, is_default_db=(DB_PATH == _DEFAULT_DB_PATH)
+            )
+            if remote:
+                return remote
+    except Exception:
+        pass
+    return {"enrolled": False, "consent_status": "not_enrolled", "model_version": None, "sample_count": 0, "enrolled_at": None, "deletion_requested_at": None}
 
 
 def delete_student_biometric_data(student_id: str) -> Tuple[bool, str]:
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("SELECT id FROM face_profiles WHERE student_id = ?", (student_id,))
-    if not cur.fetchone():
-        conn.close()
-        return False, "No biometric profile exists to delete."
-
+    cur.execute("SELECT email FROM students WHERE id = ?", (student_id,))
+    stu_row = cur.fetchone()
+    stu_email = str(stu_row["email"] or "").strip().lower() if stu_row else ""
+    cur.execute("SELECT id, consent_status FROM face_profiles WHERE student_id = ?", (student_id,))
+    local_fp = cur.fetchone()
+    has_local = local_fp is not None
     now_iso = datetime.now(timezone.utc).isoformat()
-    cur.execute("""
-    UPDATE face_profiles SET face_embedding = '', consent_status = 'deletion_requested', deletion_requested_at = ?
-    WHERE student_id = ?
-    """, (now_iso, student_id))
-    cur.execute("UPDATE students SET photo_path = NULL WHERE id = ?", (student_id,))
-    conn.commit()
+
+    if has_local:
+        # Immediately revoke local consent & purge local embedding regardless of remote network state
+        cur.execute("""
+        UPDATE face_profiles SET face_embedding = '', consent_status = 'deletion_requested', deletion_requested_at = ?
+        WHERE student_id = ?
+        """, (now_iso, student_id))
+        cur.execute("UPDATE students SET photo_path = NULL WHERE id = ?", (student_id,))
+        conn.commit()
     conn.close()
+
+    if is_supabase_active() and stu_email not in _DEMO_SEED_EMAILS:
+        sess_state = getattr(st, "session_state", None)
+        remote_status = supabase_auth_service.get_face_status_supabase(
+            sess_state, is_default_db=(DB_PATH == _DEFAULT_DB_PATH)
+        )
+        remote_enrolled = bool(remote_status and remote_status.get("enrolled"))
+
+        if not has_local and not remote_enrolled and (remote_status is not None and remote_status.get("consent_status") == "not_enrolled"):
+            return False, "No biometric profile exists to delete."
+
+        ok_remote, rem_msg = supabase_auth_service.delete_face_profile_supabase(
+            sess_state, is_default_db=(DB_PATH == _DEFAULT_DB_PATH)
+        )
+        # If local row did not exist (fresh restart) and remote delete failed while remote still existed,
+        # record a local revocation tombstone so face verification cannot reuse any stale remote template.
+        if not has_local and ok_remote is not True and stu_row:
+            conn_t = get_db_connection()
+            try:
+                conn_t.execute("""
+                INSERT OR IGNORE INTO face_profiles (
+                    id, student_id, face_embedding, model_version, sample_count,
+                    enrolled_at, consent_status, consent_timestamp, deletion_requested_at
+                ) VALUES (?, ?, '', ?, 0, ?, 'deletion_requested', ?, ?)
+                """, (f"fp_{uuid.uuid4().hex[:10]}", student_id, face_service.MODEL_VERSION, now_iso, now_iso, now_iso))
+                conn_t.commit()
+            finally:
+                conn_t.close()
+
+        if ok_remote is not True:
+            return False, (
+                "Local biometric consent has been immediately revoked, but permanent remote deletion "
+                f"in Supabase could not be confirmed ({rem_msg}). Please sign in and retry deletion."
+            )
+        return True, "Your biometric face template has been permanently purged and consent revoked."
+
+    if not has_local:
+        return False, "No biometric profile exists to delete."
     return True, "Your biometric face template has been permanently purged and consent revoked."
 
 
@@ -3143,9 +3529,26 @@ def _get_decrypted_embedding_server_only(student_id: str) -> Tuple[Optional[np.n
     cur.execute("SELECT face_embedding, consent_status FROM face_profiles WHERE student_id = ?", (student_id,))
     row = cur.fetchone()
     conn.close()
-    if not row or row["consent_status"] != "granted" or not row["face_embedding"]:
+
+    # Never fall back to Supabase if consent was explicitly revoked or deletion was requested
+    if row is not None:
+        if row["consent_status"] != "granted" or not row["face_embedding"]:
+            return None, "Face biometric profile not enrolled or consent revoked. Please complete Face Enrollment."
+        enc_blob = row["face_embedding"]
+    else:
+        enc_blob = None
+        try:
+            sess_state = getattr(st, "session_state", None)
+            if sess_state and str(sess_state.get("user_id") or "") == str(student_id):
+                enc_blob = supabase_auth_service.get_own_encrypted_face_embedding_supabase(
+                    sess_state, is_default_db=(DB_PATH == _DEFAULT_DB_PATH)
+                )
+        except Exception:
+            enc_blob = None
+
+    if not enc_blob:
         return None, "Face biometric profile not enrolled or consent revoked. Please complete Face Enrollment."
-    vec = crypto_service.decrypt_embedding(row["face_embedding"])
+    vec = crypto_service.decrypt_embedding(enc_blob)
     if vec is None:
         return None, "Stored biometric template could not be decrypted. Please re-enroll your face."
     return vec, "OK"
@@ -3240,6 +3643,7 @@ def get_student_profile(student_id: str) -> Dict[str, Any]:
     conn.close()
     if row:
         d = dict(row)
+        d["found"] = True
         d["name"] = d.get("full_name") or d.get("name") or "Student"
         d["roll_no"] = d.get("roll_number") or d.get("roll_no") or ""
         d["section"] = d.get("enrolled_section") or d.get("section") or "A"
@@ -3248,8 +3652,9 @@ def get_student_profile(student_id: str) -> Dict[str, Any]:
         d["face_status"] = fp
         return d
     return {
-        "id": student_id, "name": "Student", "roll_no": "", "email": f"{student_id}@university.edu",
-        "overall_pct": 100, "section": "A", "academic_class_id": None, "face_enrolled": False,
+        "id": student_id, "found": False, "name": "Student", "roll_no": "", "email": "",
+        "overall_pct": None, "branch": None, "academic_year": None, "semester": None,
+        "section": None, "academic_class_id": None, "face_enrolled": False,
         "face_status": {"enrolled": False, "consent_status": "not_enrolled"},
     }
 

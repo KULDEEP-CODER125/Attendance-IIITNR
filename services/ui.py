@@ -615,11 +615,16 @@ def sidebar(role: str, name: str, user_email: str = ""):
 
             clear_attendance_verification_state()
             for key in [
-                "logged_in", "role", "user_id", "name", "email", "active_session",
+                "logged_in", "role", "user_id", "auth_user_id", "name", "email", "active_session",
                 "department", "branch", "academic_year", "semester", "section", "roll_no",
-                "_stu_portal_owner",
+                "approval_status", "supa_access_token", "supa_refresh_token", "supabase",
+                "_stu_portal_owner", "just_enrolled_face",
+                "fac_reg_step", "fac_personal", "fac_assign_rows", "fac_registered_summary",
             ]:
                 st.session_state.pop(key, None)
+            for dyn_key in list(st.session_state.keys()):
+                if str(dyn_key).startswith(("curr_sync_", "enroll_frames_")):
+                    st.session_state.pop(dyn_key, None)
 
             st.switch_page("app.py")
 

@@ -89,19 +89,9 @@ if step == 1:
             if not ok_v:
                 st.error(v_msg)
             else:
-                # Check uniqueness early so faculty knows immediately before adding assignments
-                conn = backend.get_db_connection()
-                cur = conn.cursor()
-                cur.execute("SELECT id FROM users WHERE lower(email) = ?", (email.strip().lower(),))
-                dup_email = cur.fetchone() is not None
-                cur.execute("SELECT id FROM faculty WHERE lower(employee_id) = ?", (employee_id.strip().lower(),))
-                dup_emp = cur.fetchone() is not None
-                conn.close()
-
-                if dup_email:
-                    st.error("A user account with this Faculty Email already exists.")
-                elif dup_emp:
-                    st.error(f"Employee ID '{employee_id.strip().upper()}' is already registered.")
+                dup_msg = backend.check_faculty_registration_duplicates(email, employee_id)
+                if dup_msg:
+                    st.error(dup_msg)
                 else:
                     st.session_state["fac_personal"] = {
                         "full_name": full_name.strip(),

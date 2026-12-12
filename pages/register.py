@@ -139,19 +139,29 @@ with col_form:
             selected_minor_stream=selected_minor,
         )
         if ok:
-            st.session_state["logged_in"] = True
-            st.session_state["role"] = "student"
-            st.session_state["user_id"] = new_user["id"]
-            st.session_state["name"] = new_user["full_name"]
-            st.session_state["email"] = new_user["email"]
-            st.session_state["department"] = new_user["department"]
-            st.session_state["branch"] = new_user["branch"]
-            st.session_state["academic_year"] = new_user["academic_year"]
-            st.session_state["semester"] = new_user["semester"]
-            st.session_state["section"] = new_user["section"]
-            st.session_state["roll_no"] = new_user["roll_number"]
-            st.success(msg)
-            st.switch_page("pages/face_enrollment.py")
+            if new_user.get("email_confirmation_pending"):
+                st.success(msg)
+                st.info("Your profile has been permanently saved. Please verify your email link and sign in via Account Login to enroll your face.")
+            else:
+                st.session_state["logged_in"] = True
+                st.session_state["role"] = "student"
+                st.session_state["user_id"] = new_user["id"]
+                st.session_state["auth_user_id"] = new_user.get("auth_user_id") or new_user["id"]
+                st.session_state["name"] = new_user["full_name"]
+                st.session_state["email"] = new_user["email"]
+                st.session_state["department"] = new_user["department"]
+                st.session_state["branch"] = new_user["branch"]
+                st.session_state["academic_year"] = new_user["academic_year"]
+                st.session_state["semester"] = new_user["semester"]
+                st.session_state["section"] = new_user["section"]
+                st.session_state["roll_no"] = new_user["roll_number"]
+                if new_user.get("supa_access_token"):
+                    st.session_state["supa_access_token"] = new_user["supa_access_token"]
+                if new_user.get("supa_refresh_token"):
+                    st.session_state["supa_refresh_token"] = new_user["supa_refresh_token"]
+                backend.restore_supabase_session(st.session_state)
+                st.success(msg)
+                st.switch_page("pages/face_enrollment.py")
         else:
             st.error(msg)
 

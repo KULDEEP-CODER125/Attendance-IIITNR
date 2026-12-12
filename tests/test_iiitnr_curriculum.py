@@ -34,6 +34,8 @@ def _olivetti_bgr(img_2d: np.ndarray, shift_x: int = 0, shift_y: int = 0) -> np.
 class IIITNRCurriculumAndAttendanceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._orig_disable_sb = os.environ.get("ATTENDEASE_DISABLE_SUPABASE")
+        os.environ["ATTENDEASE_DISABLE_SUPABASE"] = "1"
         cls._backup_db = backend.DB_PATH + ".bak_iiitnr"
         if os.path.exists(backend.DB_PATH):
             shutil.copy2(backend.DB_PATH, cls._backup_db)
@@ -51,6 +53,10 @@ class IIITNRCurriculumAndAttendanceTests(unittest.TestCase):
     def tearDownClass(cls):
         if os.path.exists(cls._backup_db):
             shutil.move(cls._backup_db, backend.DB_PATH)
+        if cls._orig_disable_sb is None:
+            os.environ.pop("ATTENDEASE_DISABLE_SUPABASE", None)
+        else:
+            os.environ["ATTENDEASE_DISABLE_SUPABASE"] = cls._orig_disable_sb
 
     def _register_stu(self, br: str, yr: str, sem: str, sec: str = "A"):
         tag = uuid.uuid4().hex[:6]

@@ -47,10 +47,14 @@ user_id = st.session_state.get("user_id")
 if not user_id:
     st.error("Security Violation: Authenticated student identity is missing.")
     st.stop()
+backend.restore_supabase_session(st.session_state)
 if st.session_state.get("_stu_portal_owner") != user_id:
     clear_attendance_verification_state()
     st.session_state["_stu_portal_owner"] = user_id
 student_prof = backend.get_student_profile(user_id)
+if not student_prof.get("found"):
+    st.error("Student profile not found. Please sign out and complete registration or sign in again.")
+    st.stop()
 name = student_prof.get("name") or st.session_state.get("name", "Student")
 email = student_prof.get("email") or st.session_state.get("email", "")
 roll_no = student_prof.get("roll_no") or st.session_state.get("roll_no", "")
@@ -814,10 +818,16 @@ with tab_face_profile:
 
         st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
 
+        if "face_delete_feedback" in st.session_state:
+            ok_df, msg_df = st.session_state.pop("face_delete_feedback")
+            if ok_df:
+                st.warning(msg_df)
+            elif "no biometric profile" in str(msg_df).lower():
+                st.info(msg_df)
+            else:
+                st.error(msg_df)
+
         if st.button("🗑️ Request Deletion of Biometric Data", use_container_width=True):
             ok_d, d_msg = backend.delete_student_biometric_data(user_id)
-            if ok_d:
-                st.warning(d_msg)
-                st.rerun()
-            else:
-                st.info(d_msg)
+            st.session_state["face_delete_feedback"] = (ok_d, d_msg)
+            st.rerun()

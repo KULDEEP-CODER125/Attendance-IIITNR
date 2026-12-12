@@ -38,7 +38,11 @@ actor_role = st.session_state.get("role", "unauthorized")
 if not user_id:
     st.error("Security Violation: Authenticated faculty identity is missing.")
     st.stop()
+backend.restore_supabase_session(st.session_state)
 fac_prof = backend.get_faculty_profile(user_id)
+if not fac_prof.get("found"):
+    st.error("Faculty profile not found. Please complete faculty registration or contact the Administrator.")
+    st.stop()
 name = fac_prof.get("full_name") or st.session_state.get("name", "Faculty")
 email = fac_prof.get("email") or st.session_state.get("email", "")
 department = fac_prof.get("department") or st.session_state.get("department", "CSE")
