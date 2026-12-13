@@ -36,7 +36,26 @@ SUPABASE_URL = "https://<your-project-ref>.supabase.co"
 SUPABASE_KEY = "<your-supabase-publishable-or-anon-key>"
 BIOMETRIC_KEY = "<optional-32-byte-fernet-key>"
 QR_SECRET_KEY = "<optional-hmac-secret>"
+ATTENDEASE_DEMO_ADMIN_KEY = "<unique-token-url-safe-secret-at-least-32-characters>"
 ```
+
+### Supabase demo Admin capability
+
+When Supabase is enabled, the local `admin123` demo credential is deliberately not authorized for cloud writes. For a one-operator college demo without creating another Supabase Auth user:
+
+1. Generate a unique key with `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`.
+2. Add it as `ATTENDEASE_DEMO_ADMIN_KEY` in Streamlit Cloud secrets. Keep the key private and do not commit it.
+3. Apply migration [`supabase/migrations/008_demo_admin_capability.sql`](supabase/migrations/008_demo_admin_capability.sql) in Supabase SQL Editor.
+4. Compute the key's SHA-256 hex digest locally with `python3 -c 'import hashlib; print(hashlib.sha256(b"<your-key>").hexdigest())'` and insert only that digest in Supabase:
+
+   ```sql
+   INSERT INTO private.attendease_demo_admin_config (singleton, key_sha256)
+   VALUES (TRUE, '<sha256-hex-digest>')
+   ON CONFLICT (singleton) DO UPDATE
+   SET key_sha256 = EXCLUDED.key_sha256, updated_at = NOW();
+   ```
+
+5. In AttendEase's **1-Click Fast Demo** tab, enter the private key to open Faculty Management. The same credential also works in Account Login with `admin@university.edu`. The server invokes only the narrowly scoped demo Admin faculty/assignment RPCs; no service-role key is used. Invalid keys are rejected by PostgreSQL. Normal Supabase Auth Admins continue to use `public.is_admin()` and existing RLS policies.
 
 ---
 

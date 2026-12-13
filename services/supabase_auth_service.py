@@ -12,6 +12,7 @@ Handles:
 import os
 import re
 import uuid
+import hmac
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
@@ -49,6 +50,38 @@ def get_supabase_credentials() -> Tuple[str, str]:
     except Exception:
         pass
     return "", ""
+
+
+def get_demo_admin_key() -> str:
+    """Returns the optional high-entropy demo Admin capability from server config."""
+    value = os.environ.get("ATTENDEASE_DEMO_ADMIN_KEY", "").strip()
+    if value:
+        return value if len(value) >= 32 else ""
+    try:
+        import streamlit as st
+        if hasattr(st, "secrets"):
+            value = str(st.secrets.get("ATTENDEASE_DEMO_ADMIN_KEY", "")).strip()
+            return value if len(value) >= 32 else ""
+    except Exception:
+        pass
+    return ""
+
+
+def authenticate_demo_admin_password(email: str, password: str) -> Optional[Dict[str, Any]]:
+    """Builds a demo Admin session only when the operator supplies the configured secret."""
+    key = get_demo_admin_key()
+    if email.strip().lower() != "admin@university.edu" or not key or not hmac.compare_digest(password or "", key):
+        return None
+    return {
+        "id": "demo_admin",
+        "auth_user_id": "demo_admin",
+        "name": "University Administrator",
+        "email": "admin@university.edu",
+        "department": "Administration",
+        "role": "admin",
+        "approval_status": "APPROVED",
+        "demo_admin_key": key,
+    }
 
 
 def is_supabase_enabled(is_default_db: bool = True) -> bool:
@@ -900,7 +933,12 @@ def sync_admin_faculty_status_supabase(
     new_status: str,
     is_default_db: bool = True,
 ) -> Optional[bool]:
-    """Updates faculty approval in Supabase and confirms that a row was updated."""
+    """Updates faculty approval using an authenticated Supabase Admin session.
+
+    Supabase is authoritative when enabled: a local/demo session without a user
+    JWT must never issue an anonymous write, and the update is successful only
+    when PostgREST returns the requested row and status.
+    """
     if not is_supabase_enabled(is_default_db=is_default_db):
         return None
 
@@ -913,20 +951,61 @@ def sync_admin_faculty_status_supabase(
     if client is None:
         return False
 
+    access_token = session_state.get("supa_access_token") if session_state else None
+    if not access_token:
+        demo_key = session_state.get("demo_admin_key") if session_state else None
+        if not demo_key or session_state.get("role") != "admin":
+            raise RuntimeError(
+                "No authenticated Supabase Admin session or configured demo Admin capability is available."
+            )
+        try:
+            response = client.rpc("demo_admin_set_faculty_status", {
+                "p_demo_key": demo_key,
+                "p_faculty_id": faculty_id,
+                "p_status": new_status.upper(),
+            }).execute()
+            data = getattr(response, "data", None)
+            if isinstance(data, list) and data:
+                data = data[0]
+            if not isinstance(data, dict) or str(data.get("id")) != str(faculty_id) or str(data.get("approval_status", "")).upper() != new_status.upper():
+                raise RuntimeError("Demo Admin RPC returned no confirmed faculty status row.")
+            return True
+        except Exception as exc:
+            raise RuntimeError(f"Supabase demo Admin faculty update failed: {exc}") from exc
+
     try:
+        # Fail with a useful distinction between a missing admin role and an
+        # RLS/update failure. The database policy remains the write authority.
+        admin_res = client.rpc("is_admin", {}).execute()
+        if getattr(admin_res, "data", None) is not True:
+            raise RuntimeError(
+                "The signed-in Supabase user is not recognized as an Admin. Verify that their auth.users UUID has role='admin' in public.user_roles."
+            )
+
         response = (
             client.table("faculty")
             .update({"approval_status": new_status})
             .eq("id", faculty_id)
+            .select("id, approval_status")
             .execute()
         )
 
         updated_rows = getattr(response, "data", None) or []
-        return any(str(row.get("id")) == str(faculty_id) for row in updated_rows)
+        confirmed = any(
+            str(row.get("id")) == str(faculty_id)
+            and str(row.get("approval_status", "")).upper() == new_status.upper()
+            for row in updated_rows
+        )
+        if not confirmed:
+            raise RuntimeError(
+                "Supabase returned no confirmed faculty row. Check the faculty UUID and the Admin UPDATE/SELECT RLS policies."
+            )
+        return True
 
     except Exception as exc:
-        print(f"Faculty approval sync failed: {exc}")
-        return False
+        # Preserve the PostgREST/RLS error for the Admin UI; do not claim
+        # success or silently fall back to the SQLite cache.
+        raise RuntimeError(f"Supabase faculty approval update failed: {exc}") from exc
 
 
 
@@ -940,12 +1019,52 @@ def sync_admin_assignment_status_supabase(
         return None
     client = restore_supabase_session(session_state, is_default_db=is_default_db) if session_state else create_supabase_client()
     if client is None:
-        return None
+        raise RuntimeError("Supabase client could not be initialized.")
+    status_up = str(new_status or "").strip().upper()
+    if status_up not in ("APPROVED", "REJECTED", "PENDING"):
+        raise RuntimeError("Invalid assignment approval status.")
+
+    access_token = session_state.get("supa_access_token") if session_state else None
+    if not access_token:
+        demo_key = session_state.get("demo_admin_key") if session_state else None
+        if not demo_key or session_state.get("role") != "admin":
+            raise RuntimeError("No authenticated Supabase Admin session or configured demo Admin capability is available.")
+        try:
+            response = client.rpc("demo_admin_set_assignment_status", {
+                "p_demo_key": demo_key,
+                "p_assignment_id": assignment_id,
+                "p_status": status_up,
+            }).execute()
+            data = getattr(response, "data", None)
+            if isinstance(data, list) and data:
+                data = data[0]
+            if not isinstance(data, dict) or str(data.get("id")) != str(assignment_id) or str(data.get("approval_status", "")).upper() != status_up:
+                raise RuntimeError("Demo Admin RPC returned no confirmed assignment status row.")
+            return True
+        except Exception as exc:
+            raise RuntimeError(f"Supabase demo Admin assignment update failed: {exc}") from exc
+
     try:
-        client.table("faculty_subjects").update({"approval_status": new_status}).eq("id", assignment_id).execute()
+        admin_res = client.rpc("is_admin", {}).execute()
+        if getattr(admin_res, "data", None) is not True:
+            raise RuntimeError("The signed-in Supabase user is not recognized as an Admin.")
+        response = (
+            client.table("faculty_subjects")
+            .update({"approval_status": status_up})
+            .eq("id", assignment_id)
+            .select("id, approval_status")
+            .execute()
+        )
+        rows = getattr(response, "data", None) or []
+        if not any(
+            str(row.get("id")) == str(assignment_id)
+            and str(row.get("approval_status", "")).upper() == status_up
+            for row in rows
+        ):
+            raise RuntimeError("Supabase returned no confirmed assignment row. Check the assignment UUID and Admin RLS policies.")
         return True
-    except Exception:
-        return False
+    except Exception as exc:
+        raise RuntimeError(f"Supabase assignment approval update failed: {exc}") from exc
 
 
 def fetch_all_faculty_directory_supabase(
@@ -959,12 +1078,29 @@ def fetch_all_faculty_directory_supabase(
     if client is None:
         return None
     try:
+        if not (session_state and session_state.get("supa_access_token")):
+            demo_key = session_state.get("demo_admin_key") if session_state else None
+            if not demo_key or session_state.get("role") != "admin":
+                raise RuntimeError("Sign in with a Supabase Admin account or configured demo Admin key to load the faculty directory.")
+            response = client.rpc("demo_admin_faculty_directory", {"p_demo_key": demo_key}).execute()
+            data = getattr(response, "data", None)
+            if not isinstance(data, list):
+                raise RuntimeError("Supabase demo Admin directory RPC returned an invalid response.")
+            return [dict(row) for row in data if isinstance(row, dict)]
+        admin_res = client.rpc("is_admin", {}).execute()
+        if getattr(admin_res, "data", None) is not True:
+            raise RuntimeError("The signed-in Supabase user is not recognized as an Admin.")
         f_res = client.table("faculty").select("*").execute()
         facs = [dict(r) for r in (getattr(f_res, "data", None) or [])]
         if not facs:
             return []
         fs_res = client.table("faculty_subjects").select("*").execute()
         all_fs = [dict(r) for r in (getattr(fs_res, "data", None) or [])]
+        sub_res = client.table("subjects").select("*").execute()
+        subject_map = {
+            str(row.get("id")): row
+            for row in (getattr(sub_res, "data", None) or [])
+        }
         ac_map: Dict[str, Dict[str, Any]] = {}
         try:
             ac_res = client.table("academic_classes").select("id, academic_year, branch, semester").execute()
@@ -976,6 +1112,12 @@ def fetch_all_faculty_directory_supabase(
         for item in all_fs:
             fid = str(item.get("faculty_id") or "")
             cid = str(item.get("academic_class_id") or "")
+            sub = subject_map.get(str(item.get("subject_id") or ""), {})
+            item.setdefault("subject_code", sub.get("subject_code") or sub.get("code"))
+            item.setdefault("subject_name", sub.get("subject_name") or sub.get("name") or "Unknown subject")
+            item.setdefault("subject_type", sub.get("subject_type") or "Theory")
+            item.setdefault("location", sub.get("location") or sub.get("room"))
+            item.setdefault("is_active", sub.get("is_active", True))
             if cid in ac_map:
                 item.setdefault("academic_year", ac_map[cid].get("academic_year"))
                 item.setdefault("branch", ac_map[cid].get("branch"))
@@ -984,5 +1126,33 @@ def fetch_all_faculty_directory_supabase(
         for f in facs:
             f["assignments"] = by_fac.get(str(f["id"]), [])
         return facs
-    except Exception:
+    except Exception as exc:
+        raise RuntimeError(f"Could not load faculty directory from Supabase: {exc}") from exc
+
+
+def get_authenticated_faculty_profile_supabase(
+    session_state: Any,
+    faculty_id: str,
+    is_default_db: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Fetches the current faculty profile through the caller-bound Auth JWT."""
+    if not is_supabase_enabled(is_default_db=is_default_db):
         return None
+    if not session_state or not session_state.get("supa_access_token"):
+        raise RuntimeError("No authenticated Supabase session is available. Please sign in again.")
+    client = restore_supabase_session(session_state, is_default_db=is_default_db)
+    if client is None:
+        raise RuntimeError("Could not restore the authenticated Supabase session. Please sign in again.")
+    try:
+        response = client.rpc("get_my_auth_profile", {}).execute()
+        profile = getattr(response, "data", None)
+        if isinstance(profile, list) and profile:
+            profile = profile[0]
+        if not isinstance(profile, dict) or not profile.get("found"):
+            return None
+        if profile.get("role") != "faculty" or str(profile.get("id")) != str(faculty_id):
+            raise RuntimeError("The authenticated Supabase profile does not match this faculty session.")
+        profile["found"] = True
+        return profile
+    except Exception as exc:
+        raise RuntimeError(f"Could not refresh faculty profile from Supabase: {exc}") from exc

@@ -37,6 +37,24 @@ name = st.session_state.get("name", "University Administrator")
 email = st.session_state.get("email", "admin@university.edu")
 backend.restore_supabase_session(st.session_state)
 
+if (
+    backend.is_supabase_active()
+    and not st.session_state.get("supa_access_token")
+    and not st.session_state.get("demo_admin_key")
+):
+    st.error(
+        "This Admin session has no Supabase Auth token. Local demo Admin access cannot manage the Supabase database."
+    )
+    st.info("Return to Account Login and sign in with the Supabase Auth account assigned the admin role.")
+    if st.button("Return to Supabase sign in"):
+        for auth_key in (
+            "logged_in", "role", "user_id", "auth_user_id", "name", "email",
+            "supa_access_token", "supa_refresh_token", "supabase", "demo_admin_key",
+        ):
+            st.session_state.pop(auth_key, None)
+        st.switch_page("app.py")
+    st.stop()
+
 sidebar("admin", name, email)
 
 all_faculty = backend.get_all_faculty_with_assignments()
@@ -120,17 +138,17 @@ with tab_approvals:
                         ok_a, msg_a = backend.admin_set_faculty_status(actor_role, fac["id"], "APPROVED")
                         if ok_a:
                             st.success(msg_a)
+                            st.rerun()
                         else:
                             st.error(msg_a)
-                        st.rerun()
                 with b_f2:
                     if st.button("❌ Reject Account", key=f"rej_fac_{fac['id']}", use_container_width=True, disabled=(f_status == "REJECTED")):
                         ok_r, msg_r = backend.admin_set_faculty_status(actor_role, fac["id"], "REJECTED")
                         if ok_r:
                             st.warning(msg_r)
+                            st.rerun()
                         else:
                             st.error(msg_r)
-                        st.rerun()
 
                 assigns = fac.get("assignments", [])
                 if not assigns:
@@ -148,12 +166,20 @@ with tab_approvals:
                             )
                         with c_act1:
                             if st.button("Approve", key=f"app_asg_{a['id']}", use_container_width=True, disabled=(a_stat == "APPROVED")):
-                                backend.admin_set_assignment_status(actor_role, a["id"], "APPROVED")
-                                st.rerun()
+                                ok_asg, msg_asg = backend.admin_set_assignment_status(actor_role, a["id"], "APPROVED")
+                                if ok_asg:
+                                    st.success(msg_asg)
+                                    st.rerun()
+                                else:
+                                    st.error(msg_asg)
                         with c_act2:
                             if st.button("Reject", key=f"rej_asg_{a['id']}", use_container_width=True, disabled=(a_stat == "REJECTED")):
-                                backend.admin_set_assignment_status(actor_role, a["id"], "REJECTED")
-                                st.rerun()
+                                ok_asg, msg_asg = backend.admin_set_assignment_status(actor_role, a["id"], "REJECTED")
+                                if ok_asg:
+                                    st.warning(msg_asg)
+                                    st.rerun()
+                                else:
+                                    st.error(msg_asg)
 
                         with st.expander(f"✏️ Edit Assignment ({a.get('subject_code') or 'TBD'} — {sec_disp})"):
                             active_branches = backend.get_active_branch_codes()

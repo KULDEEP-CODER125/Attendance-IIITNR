@@ -980,6 +980,37 @@ def _upsert_local_faculty_cache(profile: Dict[str, Any]) -> None:
                     local_cid = sr["academic_class_id"]
             if not local_cid:
                 continue
+            # Supabase may contain Admin-created subjects that are absent from
+            # this process's SQLite cache. Mirror the assignment's subject
+            # metadata so the existing local attendance/session queries can
+            # render and launch the approved class.
+            sub_name = str(a.get("subject_name") or "Unknown subject").strip()
+            sub_code = a.get("subject_code") or a.get("code")
+            cur.execute("""
+                INSERT INTO subjects (
+                    id, code, name, faculty_id, faculty_name, department, room,
+                    total_held, subject_code, subject_name, academic_class_id,
+                    branch, academic_year, semester, subject_type, location,
+                    is_active, created_at
+                ) VALUES (?, ?, ?, NULL, NULL, ?, ?, 20, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    code = COALESCE(excluded.code, subjects.code),
+                    name = excluded.name,
+                    subject_code = COALESCE(excluded.subject_code, subjects.subject_code),
+                    subject_name = excluded.subject_name,
+                    academic_class_id = excluded.academic_class_id,
+                    branch = excluded.branch,
+                    academic_year = excluded.academic_year,
+                    semester = excluded.semester,
+                    subject_type = excluded.subject_type,
+                    location = excluded.location,
+                    is_active = excluded.is_active
+            """, (
+                sub_id, sub_code, sub_name, dept_clean, a.get("location") or a.get("room"),
+                sub_code, sub_name, local_cid, normalize_branch(br or dept_clean), yr, sem,
+                a.get("subject_type") or "Theory", a.get("location") or a.get("room"),
+                1 if a.get("is_active", True) else 0, a.get("created_at") or now_iso,
+            ))
             fs_id = str(a.get("id") or f"fs_{uuid.uuid4().hex[:10]}")
             sec_val = normalize_section(a.get("section"))
             asg_stat = str(a.get("approval_status") or "PENDING").strip().upper()
@@ -2891,6 +2922,10 @@ def authenticate_user(email: str, password: str) -> tuple:
         return False, None, "Please enter your email address and password."
 
     if is_supabase_active():
+        demo_admin = supabase_auth_service.authenticate_demo_admin_password(email_clean, password)
+        if demo_admin is not None:
+            return True, demo_admin, "Demo Admin authenticated."
+
         ok_sb, sb_user, sb_msg, failure_kind = supabase_auth_service.authenticate_with_supabase(email_clean, password)
         if ok_sb and sb_user:
             role = sb_user.get("role")
@@ -2907,6 +2942,13 @@ def authenticate_user(email: str, password: str) -> tuple:
         # Report connection, unconfirmed email, or missing-profile failures directly
         if failure_kind in ("CONNECTION_ERROR", "EMAIL_NOT_CONFIRMED", "MISSING_PROFILE", "AUTH_ERROR"):
             return False, None, sb_msg
+
+        if email_clean == "admin@university.edu":
+            return False, None, (
+                "Demo Admin key was not accepted. In Streamlit Cloud, set "
+                "ATTENDEASE_DEMO_ADMIN_KEY to the exact private key you entered, then provision its "
+                "SHA-256 digest using SETUP.md. Otherwise, sign in with the Supabase Auth Admin credentials."
+            )
 
         # Only built-in seeded demo accounts may fall back to local PBKDF2 when Supabase doesn't store demos
         if email_clean not in _DEMO_SEED_EMAILS:
@@ -2992,11 +3034,22 @@ def get_all_faculty_with_assignments(status_filter: Optional[str] = None) -> Lis
                 getattr(st, "session_state", None),
                 is_default_db=(DB_PATH == _DEFAULT_DB_PATH),
             )
-            if remote_facs:
-                for rf in remote_facs:
-                    _upsert_local_faculty_cache(rf)
-        except Exception:
-            pass
+            if remote_facs is None:
+                st.error("Supabase is enabled, but the faculty directory could not be confirmed. Check the Admin Supabase session and connection.")
+                return []
+            for rf in remote_facs:
+                _upsert_local_faculty_cache(rf)
+            # Supabase is authoritative while enabled. Never show stale SQLite
+            # rows as if they were the current remote faculty directory.
+            return [
+                dict(remote)
+                for remote in remote_facs
+                if not status_filter
+                or str(remote.get("approval_status", "")).upper() == status_filter.upper()
+            ]
+        except Exception as exc:
+            st.error(f"Could not load faculty from Supabase: {exc}")
+            return []
     conn = get_db_connection()
     cur = conn.cursor()
     if status_filter:
@@ -3085,19 +3138,26 @@ def admin_set_assignment_status(actor_role: str, assignment_id: str, new_status:
     if status_up not in ("APPROVED", "REJECTED", "PENDING"):
         return False, "Invalid approval status."
 
+    if is_supabase_active():
+        try:
+            synced = supabase_auth_service.sync_admin_assignment_status_supabase(
+                getattr(st, "session_state", None),
+                assignment_id,
+                status_up,
+                is_default_db=(DB_PATH == _DEFAULT_DB_PATH),
+            )
+            if synced is not True:
+                return False, "Supabase did not confirm the assignment status update."
+        except Exception as exc:
+            return False, f"Supabase assignment approval failed: {exc}"
+
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("UPDATE faculty_subjects SET approval_status = ? WHERE id = ?", (status_up, assignment_id))
     affected = cur.rowcount
     conn.commit()
     conn.close()
-    try:
-        supabase_auth_service.sync_admin_assignment_status_supabase(
-            getattr(st, "session_state", None), assignment_id, status_up, is_default_db=(DB_PATH == _DEFAULT_DB_PATH)
-        )
-    except Exception:
-        pass
-    if not affected:
+    if not affected and not is_supabase_active():
         return False, "Teaching assignment not found."
     return True, f"Assignment marked as {status_up}."
 
@@ -3151,6 +3211,31 @@ def admin_edit_assignment(
 # ---------------- FACULTY DASHBOARD & SECTION-BASED ELIGIBILITY ----------------
 
 def get_faculty_profile(faculty_id: str) -> Dict[str, Any]:
+    if is_supabase_active():
+        try:
+            remote_profile = supabase_auth_service.get_authenticated_faculty_profile_supabase(
+                getattr(st, "session_state", None),
+                faculty_id,
+                is_default_db=(DB_PATH == _DEFAULT_DB_PATH),
+            )
+            if remote_profile:
+                return remote_profile
+            return {
+                "id": faculty_id,
+                "found": False,
+                "full_name": "Faculty",
+                "approval_status": "PENDING",
+                "error": "No matching faculty profile was returned by Supabase.",
+            }
+        except Exception as exc:
+            return {
+                "id": faculty_id,
+                "found": False,
+                "full_name": "Faculty",
+                "approval_status": "PENDING",
+                "error": str(exc),
+            }
+
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("SELECT * FROM faculty WHERE id = ?", (faculty_id,))

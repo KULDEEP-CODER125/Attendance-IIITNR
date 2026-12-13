@@ -41,7 +41,10 @@ if not user_id:
 backend.restore_supabase_session(st.session_state)
 fac_prof = backend.get_faculty_profile(user_id)
 if not fac_prof.get("found"):
-    st.error("Faculty profile not found. Please complete faculty registration or contact the Administrator.")
+    st.error(
+        fac_prof.get("error")
+        or "Faculty profile not found. Please complete faculty registration or contact the Administrator."
+    )
     st.stop()
 name = fac_prof.get("full_name") or st.session_state.get("name", "Faculty")
 email = fac_prof.get("email") or st.session_state.get("email", "")

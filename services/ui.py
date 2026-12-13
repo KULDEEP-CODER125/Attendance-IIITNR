@@ -618,6 +618,7 @@ def sidebar(role: str, name: str, user_email: str = ""):
                 "logged_in", "role", "user_id", "auth_user_id", "name", "email", "active_session",
                 "department", "branch", "academic_year", "semester", "section", "roll_no",
                 "approval_status", "supa_access_token", "supa_refresh_token", "supabase",
+                "demo_admin_key",
                 "_stu_portal_owner", "just_enrolled_face",
                 "fac_reg_step", "fac_personal", "fac_assign_rows", "fac_registered_summary",
             ]:

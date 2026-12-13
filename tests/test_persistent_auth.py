@@ -12,6 +12,7 @@ import tempfile
 import types
 import unittest
 import uuid
+from unittest.mock import patch
 
 import numpy as np
 
@@ -54,6 +55,7 @@ class MockSupabaseStore:
         self.signin_calls = 0
         self.signout_calls = 0
         self.fail_mode = None  # None | "connect_error" | "db_write_error"
+        self.demo_admin_key = ""
 
     def make_client(self):
         return _MockSupabaseClient(self)
@@ -70,7 +72,10 @@ class _MockTableQuery:
         self._limit = None
 
     def select(self, *_args, **_kwargs):
-        self._op = "select"
+        # In PostgREST, update(...).select(...) requests a representation of
+        # changed rows; it does not turn the operation into a SELECT.
+        if self._op != "update":
+            self._op = "select"
         return self
 
     def insert(self, payload):
@@ -231,6 +236,38 @@ class _MockRpcBuilder:
             raise RuntimeError("Simulated database write failure")
 
         uid = self.client._current_uid
+        if self.fn_name == "demo_admin_faculty_directory":
+            if self.params.get("p_demo_key") != self.store.demo_admin_key:
+                raise RuntimeError("Unauthorized demo Admin capability.")
+            return _MockResp(data=[dict(row) for row in self.store.tables["faculty"]])
+        if self.fn_name == "demo_admin_set_faculty_status":
+            if self.params.get("p_demo_key") != self.store.demo_admin_key:
+                raise RuntimeError("Unauthorized demo Admin capability.")
+            faculty = next(
+                (row for row in self.store.tables["faculty"] if row["id"] == self.params.get("p_faculty_id")),
+                None,
+            )
+            if not faculty:
+                raise RuntimeError("Faculty record not found.")
+            faculty["approval_status"] = self.params["p_status"]
+            return _MockResp(data={"id": faculty["id"], "approval_status": faculty["approval_status"]})
+        if self.fn_name == "demo_admin_set_assignment_status":
+            if self.params.get("p_demo_key") != self.store.demo_admin_key:
+                raise RuntimeError("Unauthorized demo Admin capability.")
+            assignment = next(
+                (row for row in self.store.tables["faculty_subjects"] if row["id"] == self.params.get("p_assignment_id")),
+                None,
+            )
+            if not assignment:
+                raise RuntimeError("Teaching assignment not found.")
+            assignment["approval_status"] = self.params["p_status"]
+            return _MockResp(data={"id": assignment["id"], "approval_status": assignment["approval_status"]})
+        if self.fn_name == "is_admin":
+            is_admin = any(
+                row.get("auth_user_id") == uid and row.get("role") == "admin"
+                for row in self.store.tables["user_roles"]
+            )
+            return _MockResp(data=is_admin)
         if self.fn_name == "complete_student_registration":
             p = self.params
             auth_uid = p["p_auth_user_id"]
@@ -402,8 +439,18 @@ class PersistentAuthTests(unittest.TestCase):
         backend.init_database()
         self.store = MockSupabaseStore()
         supabase_auth_service.set_client_factory(lambda _u, _k: self.store.make_client())
+        for key in ("logged_in", "role", "user_id", "supa_access_token", "supa_refresh_token", "supabase"):
+            try:
+                backend.st.session_state.pop(key, None)
+            except Exception:
+                pass
 
     def tearDown(self):
+        for key in ("logged_in", "role", "user_id", "supa_access_token", "supa_refresh_token", "supabase"):
+            try:
+                backend.st.session_state.pop(key, None)
+            except Exception:
+                pass
         supabase_auth_service.set_client_factory(None)
         backend.DB_PATH = self.orig_db_path
         self.tmp_dir.cleanup()
@@ -413,6 +460,121 @@ class PersistentAuthTests(unittest.TestCase):
         if os.path.exists(backend.DB_PATH):
             os.remove(backend.DB_PATH)
         backend.init_database()
+
+    def _set_supabase_admin_session(self):
+        """Attach an authenticated Admin JWT for Supabase RLS-backed writes."""
+        admin_uid = str(uuid.uuid4())
+        self.store.tables["user_roles"].append({"auth_user_id": admin_uid, "role": "admin"})
+        state = backend.st.session_state
+        state["logged_in"] = True
+        state["role"] = "admin"
+        state["user_id"] = admin_uid
+        state["supa_access_token"] = f"at_{admin_uid}_admin"
+        state["supa_refresh_token"] = f"rt_{admin_uid}"
+        state["supabase"] = self.store.make_client()
+
+    def test_faculty_approval_requires_authenticated_supabase_admin(self):
+        faculty_id = str(uuid.uuid4())
+        self.store.tables["faculty"].append({
+            "id": faculty_id,
+            "auth_user_id": str(uuid.uuid4()),
+            "approval_status": "PENDING",
+        })
+        assignment_id = str(uuid.uuid4())
+        self.store.tables["faculty_subjects"].append({"id": assignment_id, "approval_status": "PENDING"})
+
+        with self.assertRaisesRegex(RuntimeError, "No authenticated Supabase Admin session"):
+            supabase_auth_service.sync_admin_faculty_status_supabase(
+                {"logged_in": True}, faculty_id, "APPROVED"
+            )
+        self.assertEqual(self.store.tables["faculty"][0]["approval_status"], "PENDING")
+
+        non_admin_uid = str(uuid.uuid4())
+        session = {
+            "logged_in": True,
+            "supa_access_token": f"at_{non_admin_uid}_faculty",
+            "supa_refresh_token": f"rt_{non_admin_uid}",
+            "supabase": self.store.make_client(),
+        }
+        with self.assertRaisesRegex(RuntimeError, "not recognized as an Admin"):
+            supabase_auth_service.sync_admin_faculty_status_supabase(session, faculty_id, "APPROVED")
+        self.assertEqual(self.store.tables["faculty"][0]["approval_status"], "PENDING")
+
+    def test_supabase_admin_login_restores_jwt_and_loads_remote_directory(self):
+        demo_ok, _, demo_msg = backend.authenticate_user("admin@university.edu", "admin123")
+        self.assertFalse(demo_ok)
+        self.assertIn("Local demo Admin credentials", demo_msg)
+
+        admin_email = "remote.admin@iiitnr.edu.in"
+        admin_uid = str(uuid.uuid4())
+        self.store.auth_users[admin_email] = {
+            "id": admin_uid,
+            "email": admin_email,
+            "password": "AdminPassword123",
+            "metadata": {"full_name": "Remote Admin"},
+        }
+        self.store.tables["user_roles"].append({"auth_user_id": admin_uid, "role": "admin"})
+        faculty_id = str(uuid.uuid4())
+        self.store.tables["faculty"].append({
+            "id": faculty_id,
+            "auth_user_id": str(uuid.uuid4()),
+            "full_name": "Pending Faculty",
+            "email": "pending.faculty@iiitnr.edu.in",
+            "approval_status": "PENDING",
+        })
+
+        ok, admin_profile, message = backend.authenticate_user(admin_email, "AdminPassword123")
+        self.assertTrue(ok, message)
+        self.assertEqual(admin_profile["role"], "admin")
+        self.assertTrue(admin_profile.get("supa_access_token"))
+
+        state = backend.st.session_state
+        state["logged_in"] = True
+        state["role"] = "admin"
+        state["user_id"] = admin_profile["id"]
+        state["supa_access_token"] = admin_profile["supa_access_token"]
+        state["supa_refresh_token"] = admin_profile["supa_refresh_token"]
+        state["supabase"] = self.store.make_client()
+        faculty = backend.get_all_faculty_with_assignments("PENDING")
+        self.assertEqual([f["id"] for f in faculty], [faculty_id])
+
+    def test_demo_admin_capability_is_scoped_and_persists_faculty_status(self):
+        demo_key = "demo-key-for-tests-with-32-plus-random-characters"
+        faculty_id = str(uuid.uuid4())
+        self.store.demo_admin_key = demo_key
+        self.store.tables["faculty"].append({
+            "id": faculty_id,
+            "auth_user_id": str(uuid.uuid4()),
+            "full_name": "Demo Pending Faculty",
+            "email": "demo.faculty@iiitnr.edu.in",
+            "approval_status": "PENDING",
+        })
+        assignment_id = str(uuid.uuid4())
+        self.store.tables["faculty_subjects"].append({"id": assignment_id, "approval_status": "PENDING"})
+
+        with patch.dict(os.environ, {"ATTENDEASE_DEMO_ADMIN_KEY": demo_key}):
+            ok, admin_user, message = backend.authenticate_user("admin@university.edu", demo_key)
+            self.assertTrue(ok, message)
+            self.assertEqual(admin_user.get("demo_admin_key"), demo_key)
+
+        session = {
+            "logged_in": True,
+            "role": "admin",
+            "demo_admin_key": demo_key,
+            "supabase": self.store.make_client(),
+        }
+        remote = supabase_auth_service.fetch_all_faculty_directory_supabase(session)
+        self.assertEqual(remote[0]["id"], faculty_id)
+        self.assertEqual(remote[0]["approval_status"], "PENDING")
+        self.assertTrue(supabase_auth_service.sync_admin_faculty_status_supabase(session, faculty_id, "APPROVED"))
+        self.assertEqual(self.store.tables["faculty"][0]["approval_status"], "APPROVED")
+        self.assertTrue(supabase_auth_service.sync_admin_assignment_status_supabase(session, assignment_id, "APPROVED"))
+        self.assertEqual(self.store.tables["faculty_subjects"][0]["approval_status"], "APPROVED")
+
+        wrong_key_session = {**session, "demo_admin_key": "wrong-key"}
+        with self.assertRaisesRegex(RuntimeError, "Unauthorized demo Admin capability"):
+            supabase_auth_service.sync_admin_faculty_status_supabase(wrong_key_session, faculty_id, "REJECTED")
+        self.assertEqual(self.store.tables["faculty"][0]["approval_status"], "APPROVED")
 
     def test_01_student_registration_persistence_across_restart_and_no_reregister(self):
         # 1. Student Registration
@@ -521,19 +683,51 @@ class PersistentAuthTests(unittest.TestCase):
         self.assertIn("pending", pend_msg.lower())
 
         # Admin approves faculty & assignment -> persists in Supabase across another restart
+        self._set_supabase_admin_session()
+        pending_directory = backend.get_all_faculty_with_assignments("PENDING")
+        self.assertTrue(any(f["id"] == fac_login1["id"] for f in pending_directory))
+        self.assertEqual(
+            next(f for f in pending_directory if f["id"] == fac_login1["id"])["approval_status"],
+            "PENDING",
+        )
         self.assertTrue(backend.admin_set_faculty_status("admin", fac_login1["id"], "APPROVED")[0])
+        self.assertEqual(
+            next(f for f in self.store.tables["faculty"] if f["id"] == fac_login1["id"])["approval_status"],
+            "APPROVED",
+        )
         self.assertTrue(backend.admin_set_assignment_status("admin", asg_id, "APPROVED")[0])
+        self.assertEqual(
+            next(a for a in self.store.tables["faculty_subjects"] if a["id"] == asg_id)["approval_status"],
+            "APPROVED",
+        )
 
         self._simulate_app_restart()
         ok_l2, fac_login2, _ = backend.authenticate_user("kavita.iyer@iiitnr.edu.in", "Password123")
         self.assertTrue(ok_l2)
         self.assertEqual(fac_login2["approval_status"], "APPROVED")
+        state = backend.st.session_state
+        state["logged_in"] = True
+        state["role"] = "faculty"
+        state["user_id"] = fac_login2["id"]
+        state["supa_access_token"] = fac_login2["supa_access_token"]
+        state["supa_refresh_token"] = fac_login2["supa_refresh_token"]
+        state["supabase"] = self.store.make_client()
+        fresh_fac_profile = backend.get_faculty_profile(fac_login2["id"])
+        self.assertEqual(fresh_fac_profile["approval_status"], "APPROVED")
         approved_list = backend.get_faculty_assignments(fac_login2["id"], approved_only=True)
         self.assertEqual(len(approved_list), 1)
         self.assertIsNone(approved_list[0]["section"])
         ok_start_app, sess, _, _ = backend.start_assignment_attendance_session(fac_login2["id"], asg_id)
         self.assertTrue(ok_start_app)
         self.assertEqual(sess["subject_id"], os_sub["id"])
+
+        # Rejection also round-trips through the authoritative Supabase profile.
+        self._set_supabase_admin_session()
+        self.assertTrue(backend.admin_set_faculty_status("admin", fac_login2["id"], "REJECTED")[0])
+        self._simulate_app_restart()
+        ok_l3, fac_login3, _ = backend.authenticate_user("kavita.iyer@iiitnr.edu.in", "Password123")
+        self.assertTrue(ok_l3)
+        self.assertEqual(fac_login3["approval_status"], "REJECTED")
 
     def test_03_incorrect_password_duplicate_registration_and_missing_profile(self):
         # Register one student

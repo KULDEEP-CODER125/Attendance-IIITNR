@@ -337,6 +337,18 @@ class AttendEaseEndToEndTests(unittest.TestCase):
         self.assertEqual(ok_res["record"]["faculty_id"], "fac_01")
         self.assertGreaterEqual(ok_res["face_result"]["similarity"], face_service.DEFAULT_MATCH_THRESHOLD)
 
+        # The verified write is visible to the student history, faculty roster,
+        # session breakdown, and subject-level attendance calculation.
+        student_history = backend.get_student_attendance(student_id)
+        self.assertTrue(any(r["session_id"] == sess_id and r["status"] == "present" for r in student_history))
+        faculty_roster = backend.get_session_roster(sess_id)
+        self.assertTrue(any(r["student_id"] == student_id for r in faculty_roster))
+        self.assertEqual(backend.get_session_attendance_breakdown(sess_id)["present_count"], 1)
+        subject_stats = backend.get_student_enrolled_subjects_with_stats(student_id)
+        checked_subject = next(s for s in subject_stats if s["id"] == "sub_cs301")
+        self.assertEqual(checked_subject["attended"], 1)
+        self.assertTrue(any(s["id"] == sess_id for s in backend.get_all_sessions(faculty_id="fac_01")))
+
         # ------------------------------------------------------------------
         # Scenario 11: Duplicate attendance attempt -> rejected!
         # ------------------------------------------------------------------

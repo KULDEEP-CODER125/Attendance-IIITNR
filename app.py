@@ -20,6 +20,34 @@ st.set_page_config(
 
 apply_theme()
 
+
+def _activate_authenticated_session(user_data):
+    """Stores server-authenticated identity and credentials for this Streamlit session."""
+    clear_attendance_verification_state()
+    for auth_key in ("demo_admin_key", "supa_access_token", "supa_refresh_token", "supabase"):
+        st.session_state.pop(auth_key, None)
+    st.session_state["logged_in"] = True
+    st.session_state["role"] = user_data["role"]
+    st.session_state["user_id"] = user_data["id"]
+    st.session_state["auth_user_id"] = user_data.get("auth_user_id") or user_data["id"]
+    st.session_state["name"] = user_data["name"]
+    st.session_state["email"] = user_data["email"]
+    st.session_state["department"] = user_data.get("department", "CSE")
+    st.session_state["branch"] = user_data.get("branch", user_data.get("department", "CSE"))
+    st.session_state["academic_year"] = user_data.get("academic_year", "3rd Year")
+    st.session_state["semester"] = str(user_data.get("semester", "5"))
+    st.session_state["roll_no"] = user_data.get("roll_no", "")
+    st.session_state["section"] = user_data.get("section", "A")
+    if user_data.get("approval_status"):
+        st.session_state["approval_status"] = user_data["approval_status"]
+    if user_data.get("supa_access_token"):
+        st.session_state["supa_access_token"] = user_data["supa_access_token"]
+    if user_data.get("supa_refresh_token"):
+        st.session_state["supa_refresh_token"] = user_data["supa_refresh_token"]
+    if user_data.get("demo_admin_key"):
+        st.session_state["demo_admin_key"] = user_data["demo_admin_key"]
+    backend.restore_supabase_session(st.session_state)
+
 supabase = backend.restore_supabase_session(st.session_state)
 if supabase is not None:
     st.session_state["supabase"] = supabase
@@ -196,16 +224,28 @@ with right_col:
     # TAB 1: 1-CLICK INSTANT DEMO ACCESS
     # =========================================================================
     with tab_demo:
-        html("""
-        <div style="background:#F6FAF5; border:1px solid #C8D9C5; border-radius:16px; padding:14px 16px; margin:10px 0 14px 0;">
-            <div style="font-size:13px; font-weight:700; color:#162C21; margin-bottom:3px;">
-                🚀 Instant Test Mode (No Password Needed)
+        if backend.is_supabase_active():
+            html("""
+            <div style="background:#F6FAF5; border:1px solid #C8D9C5; border-radius:16px; padding:14px 16px; margin:10px 0 14px 0;">
+                <div style="font-size:13px; font-weight:700; color:#162C21; margin-bottom:3px;">
+                    🔐 Supabase Demo Admin Access
+                </div>
+                <p style="font-size:12px; color:#4E6355; margin:0; line-height:1.45;">
+                    Enter the private key supplied by the app owner. The server validates it for each protected faculty action.
+                </p>
             </div>
-            <p style="font-size:12px; color:#4E6355; margin:0; line-height:1.45;">
-                Jump into Student, Faculty, or Admin dashboards immediately, or use the Register tab for full onboarding.
-            </p>
-        </div>
-        """)
+            """)
+        else:
+            html("""
+            <div style="background:#F6FAF5; border:1px solid #C8D9C5; border-radius:16px; padding:14px 16px; margin:10px 0 14px 0;">
+                <div style="font-size:13px; font-weight:700; color:#162C21; margin-bottom:3px;">
+                    🚀 Instant Test Mode (No Password Needed)
+                </div>
+                <p style="font-size:12px; color:#4E6355; margin:0; line-height:1.45;">
+                    Jump into Student, Faculty, or Admin dashboards immediately, or use the Register tab for full onboarding.
+                </p>
+            </div>
+            """)
 
         c_demo_stu, c_demo_fac = st.columns(2, gap="medium")
 
@@ -262,28 +302,63 @@ with right_col:
                 st.switch_page("pages/faculty.py")
 
         st.markdown("<div style='height:6px;'></div>", unsafe_allow_html=True)
-        if st.button("🏛️ Enter as University Administrator →", key="btn_demo_admin", use_container_width=True):
-            st.session_state["logged_in"] = True
-            st.session_state["role"] = "admin"
-            st.session_state["user_id"] = "admin_01"
-            st.session_state["name"] = "University Administrator"
-            st.session_state["email"] = "admin@university.edu"
-            st.switch_page("pages/admin.py")
+        if backend.is_supabase_active():
+            with st.form("supabase_demo_admin_login_form"):
+                demo_admin_credential = st.text_input(
+                    "Private Demo Admin Key",
+                    type="password",
+                    placeholder="Enter the private key provided by the app owner",
+                    help="Validated on the server. The key is not embedded in the page.",
+                )
+                demo_admin_submit = st.form_submit_button(
+                    "🏛️ Open Faculty Management", type="primary", use_container_width=True
+                )
+
+            if demo_admin_submit:
+                if not demo_admin_credential:
+                    st.error("Enter the private Demo Admin Key.")
+                else:
+                    ok_demo, demo_user, demo_msg = backend.authenticate_user(
+                        "admin@university.edu", demo_admin_credential
+                    )
+                    if ok_demo and demo_user and demo_user.get("role") == "admin" and demo_user.get("demo_admin_key"):
+                        _activate_authenticated_session(demo_user)
+                        st.switch_page("pages/admin.py")
+                    else:
+                        st.error(demo_msg or "Demo Admin authorization failed.")
+        else:
+            if st.button("🏛️ Enter as University Administrator →", key="btn_demo_admin", use_container_width=True):
+                st.session_state["logged_in"] = True
+                st.session_state["role"] = "admin"
+                st.session_state["user_id"] = "admin_01"
+                st.session_state["name"] = "University Administrator"
+                st.session_state["email"] = "admin@university.edu"
+                st.switch_page("pages/admin.py")
 
     # =========================================================================
     # TAB 2: ACCOUNT LOGIN
     # =========================================================================
     with tab_account:
-        html("""
-        <div style="background:#F6FAF5; border:1px solid #C8D9C5; border-radius:14px; padding:12px 16px; margin:8px 0 16px 0;">
-            <div style="font-size:12px; font-weight:700; color:#162C21; margin-bottom:4px;">🔑 Sample Portal Credentials:</div>
-            <div style="font-size:11px; color:#4E6355; line-height:1.6;">
-                • <b>Student (Alex):</b> <code>alex.rivera@university.edu</code> / <code>alex123</code><br>
-                • <b>Approved Faculty:</b> <code>m.vance@university.edu</code> / <code>faculty123</code><br>
-                • <b>University Admin:</b> <code>admin@university.edu</code> / <code>admin123</code>
+        if backend.is_supabase_active():
+            html("""
+            <div style="background:#F6FAF5; border:1px solid #C8D9C5; border-radius:14px; padding:12px 16px; margin:8px 0 16px 0;">
+                <div style="font-size:12px; font-weight:700; color:#162C21; margin-bottom:4px;">🔐 Supabase Account Login</div>
+                <div style="font-size:11px; color:#4E6355; line-height:1.6;">
+                    Use your Supabase Auth credentials. Admin access requires the signed-in Auth user UUID to have the <code>admin</code> role in <code>public.user_roles</code>. For a demo Admin, use <code>admin@university.edu</code> with the private <code>ATTENDEASE_DEMO_ADMIN_KEY</code> configured by the app owner.
+                </div>
             </div>
-        </div>
-        """)
+            """)
+        else:
+            html("""
+            <div style="background:#F6FAF5; border:1px solid #C8D9C5; border-radius:14px; padding:12px 16px; margin:8px 0 16px 0;">
+                <div style="font-size:12px; font-weight:700; color:#162C21; margin-bottom:4px;">🔑 Sample Portal Credentials:</div>
+                <div style="font-size:11px; color:#4E6355; line-height:1.6;">
+                    • <b>Student (Alex):</b> <code>alex.rivera@university.edu</code> / <code>alex123</code><br>
+                    • <b>Approved Faculty:</b> <code>m.vance@university.edu</code> / <code>faculty123</code><br>
+                    • <b>University Admin:</b> <code>admin@university.edu</code> / <code>admin123</code>
+                </div>
+            </div>
+            """)
 
         with st.form("account_login_form"):
             st.markdown("<div style='font-size:13px; font-weight:700; color:#162C21; margin-bottom:4px;'>Email Address</div>", unsafe_allow_html=True)
@@ -301,6 +376,8 @@ with right_col:
                 ok, user_data, msg = backend.authenticate_user(email.strip(), password)
                 if ok:
                     clear_attendance_verification_state()
+                    for auth_key in ("demo_admin_key", "supa_access_token", "supa_refresh_token", "supabase"):
+                        st.session_state.pop(auth_key, None)
                     st.session_state["logged_in"] = True
                     st.session_state["role"] = user_data["role"]
                     st.session_state["user_id"] = user_data["id"]
@@ -319,6 +396,8 @@ with right_col:
                         st.session_state["supa_access_token"] = user_data["supa_access_token"]
                     if user_data.get("supa_refresh_token"):
                         st.session_state["supa_refresh_token"] = user_data["supa_refresh_token"]
+                    if user_data.get("demo_admin_key"):
+                        st.session_state["demo_admin_key"] = user_data["demo_admin_key"]
                     backend.restore_supabase_session(st.session_state)
 
                     st.success(f"Welcome back, {user_data['name']}!")
