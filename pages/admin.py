@@ -35,7 +35,14 @@ if st.session_state.get("role") != "admin":
 actor_role = st.session_state.get("role")
 name = st.session_state.get("name", "University Administrator")
 email = st.session_state.get("email", "admin@university.edu")
-backend.restore_supabase_session(st.session_state)
+has_supabase_auth_session = bool(st.session_state.get("supa_access_token"))
+demo_admin_mode = (
+    backend.is_supabase_active()
+    and not has_supabase_auth_session
+    and bool(st.session_state.get("demo_admin_key"))
+)
+if not demo_admin_mode:
+    backend.restore_supabase_session(st.session_state)
 
 if (
     backend.is_supabase_active()
@@ -59,9 +66,17 @@ sidebar("admin", name, email)
 
 all_faculty = backend.get_all_faculty_with_assignments()
 pending_faculty = [f for f in all_faculty if f.get("approval_status") == "PENDING"]
-all_subjects = backend.get_all_subjects_catalog()
-pending_sub_reqs = backend.admin_get_subject_requests(status_filter="PENDING")
-all_students = backend.get_all_enrolled_students()
+if demo_admin_mode:
+    # The demo capability is intentionally limited to faculty approval RPCs.
+    # Do not query Auth/RLS-protected admin data or present SQLite cache rows.
+    all_subjects = []
+    pending_sub_reqs = []
+    all_students = []
+    st.info("Demo Admin access is limited to faculty and assignment approvals. Sign in with an Auth-backed Supabase Admin account for catalogue, requests, student, reports, and network management.")
+else:
+    all_subjects = backend.get_all_subjects_catalog()
+    pending_sub_reqs = backend.admin_get_subject_requests(status_filter="PENDING")
+    all_students = backend.get_all_enrolled_students()
 
 hero(
     "Administrator Control Center 🛡️",
@@ -70,26 +85,32 @@ hero(
     "🏛️",
 )
 
-c1, c2, c3, c4 = st.columns(4)
-with c1:
+if demo_admin_mode:
     metric_card("⏳", "Pending Faculty", str(len(pending_faculty)), subtext="Awaiting review", pill="Review" if pending_faculty else "Clear", pill_type="amber" if pending_faculty else "green")
-with c2:
-    metric_card("📝", "Subject Requests", str(len(pending_sub_reqs)), subtext="Student suggestions pending", pill="Pending" if pending_sub_reqs else "Clear", pill_type="amber" if pending_sub_reqs else "green")
-with c3:
-    active_sub_cnt = sum(1 for s in all_subjects if s.get("is_active"))
-    metric_card("📚", "Official Subjects", str(active_sub_cnt), subtext=f"{len(all_subjects)} total in catalogue", pill="Active", pill_type="blue")
-with c4:
-    metric_card("🎓", "Total Students", str(len(all_students)), subtext="Enrolled across branches", pill="Verified", pill_type="green")
+else:
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        metric_card("⏳", "Pending Faculty", str(len(pending_faculty)), subtext="Awaiting review", pill="Review" if pending_faculty else "Clear", pill_type="amber" if pending_faculty else "green")
+    with c2:
+        metric_card("📝", "Subject Requests", str(len(pending_sub_reqs)), subtext="Student suggestions pending", pill="Pending" if pending_sub_reqs else "Clear", pill_type="amber" if pending_sub_reqs else "green")
+    with c3:
+        active_sub_cnt = sum(1 for s in all_subjects if s.get("is_active"))
+        metric_card("📚", "Official Subjects", str(active_sub_cnt), subtext=f"{len(all_subjects)} total in catalogue", pill="Active", pill_type="blue")
+    with c4:
+        metric_card("🎓", "Total Students", str(len(all_students)), subtext="Enrolled across branches", pill="Verified", pill_type="green")
 
 st.markdown("<div style='height:14px;'></div>", unsafe_allow_html=True)
 
-tab_approvals, tab_catalog, tab_requests, tab_reports, tab_network = st.tabs([
-    "🛡️ Faculty Approval",
-    "📚 Official Subject Catalogue",
-    "📝 Subject Requests",
-    "📊 College-Wide Reports",
-    "📶 Campus Wi-Fi Policy",
-])
+if demo_admin_mode:
+    tab_approvals = st.tabs(["🛡️ Faculty Approval"])[0]
+else:
+    tab_approvals, tab_catalog, tab_requests, tab_reports, tab_network = st.tabs([
+        "🛡️ Faculty Approval",
+        "📚 Official Subject Catalogue",
+        "📝 Subject Requests",
+        "📊 College-Wide Reports",
+        "📶 Campus Wi-Fi Policy",
+    ])
 
 # =========================================================================
 # TAB 1: FACULTY APPROVAL & ASSIGNMENT MANAGEMENT
@@ -110,7 +131,7 @@ with tab_approvals:
     if not faculty_list:
         st.info("No faculty registrations match this filter.")
     else:
-        configured_secs = backend.get_configured_sections()
+        configured_secs = [] if demo_admin_mode else backend.get_configured_sections()
         sec_choices = ["Optional (All Sections)"] + configured_secs
 
         for fac in faculty_list:
@@ -181,30 +202,36 @@ with tab_approvals:
                                 else:
                                     st.error(msg_asg)
 
-                        with st.expander(f"✏️ Edit Assignment ({a.get('subject_code') or 'TBD'} — {sec_disp})"):
-                            active_branches = backend.get_active_branch_codes()
-                            e_yr = st.selectbox("Academic Year", backend.ACADEMIC_YEARS, index=backend.ACADEMIC_YEARS.index(a["academic_year"]), key=f"eyr_{a['id']}")
-                            e_br = st.selectbox("Branch", active_branches, index=active_branches.index(a["branch"]) if a["branch"] in active_branches else 0, key=f"ebr_{a['id']}")
-                            valid_sems = backend.YEAR_TO_SEMESTERS[e_yr]
-                            sem_idx = valid_sems.index(a["semester"]) if a["semester"] in valid_sems else 0
-                            e_sem = st.selectbox("Semester", valid_sems, index=sem_idx, key=f"esem_{a['id']}")
-                            cur_sec_lbl = a["section"] if a["section"] in configured_secs else "Optional (All Sections)"
-                            e_sec = st.selectbox("Section (Optional)", sec_choices, index=sec_choices.index(cur_sec_lbl), key=f"esec_{a['id']}")
-                            avail_subs = backend.get_subjects_for_class(e_yr, e_br, e_sem, active_only=True, include_minor_courses=True)
-                            if avail_subs:
-                                s_map = {f"{s.get('subject_code') or 'TBD'} — {s['subject_name']}": s["id"] for s in avail_subs}
-                                e_sub_lbl = st.selectbox("Subject", list(s_map.keys()), key=f"esub_{a['id']}")
-                                if st.button("💾 Save Assignment Changes", key=f"esave_{a['id']}"):
-                                    ok_e, msg_e = backend.admin_edit_assignment(
-                                        actor_role, a["id"], e_yr, e_br, e_sem, s_map[e_sub_lbl], backend.normalize_section(e_sec)
-                                    )
-                                    if ok_e:
-                                        st.success(msg_e)
-                                        st.rerun()
-                                    else:
-                                        st.error(msg_e)
-                            else:
-                                st.warning("No active official subjects exist for that class combination.")
+                        if demo_admin_mode:
+                            st.caption("Assignment editing requires an Auth-backed Supabase Admin session.")
+                        else:
+                            with st.expander(f"✏️ Edit Assignment ({a.get('subject_code') or 'TBD'} — {sec_disp})"):
+                                active_branches = backend.get_active_branch_codes()
+                                e_yr = st.selectbox("Academic Year", backend.ACADEMIC_YEARS, index=backend.ACADEMIC_YEARS.index(a["academic_year"]), key=f"eyr_{a['id']}")
+                                e_br = st.selectbox("Branch", active_branches, index=active_branches.index(a["branch"]) if a["branch"] in active_branches else 0, key=f"ebr_{a['id']}")
+                                valid_sems = backend.YEAR_TO_SEMESTERS[e_yr]
+                                sem_idx = valid_sems.index(a["semester"]) if a["semester"] in valid_sems else 0
+                                e_sem = st.selectbox("Semester", valid_sems, index=sem_idx, key=f"esem_{a['id']}")
+                                cur_sec_lbl = a["section"] if a["section"] in configured_secs else "Optional (All Sections)"
+                                e_sec = st.selectbox("Section (Optional)", sec_choices, index=sec_choices.index(cur_sec_lbl), key=f"esec_{a['id']}")
+                                avail_subs = backend.get_subjects_for_class(e_yr, e_br, e_sem, active_only=True, include_minor_courses=True)
+                                if avail_subs:
+                                    s_map = {f"{s.get('subject_code') or 'TBD'} — {s['subject_name']}": s["id"] for s in avail_subs}
+                                    e_sub_lbl = st.selectbox("Subject", list(s_map.keys()), key=f"esub_{a['id']}")
+                                    if st.button("💾 Save Assignment Changes", key=f"esave_{a['id']}"):
+                                        ok_e, msg_e = backend.admin_edit_assignment(
+                                            actor_role, a["id"], e_yr, e_br, e_sem, s_map[e_sub_lbl], backend.normalize_section(e_sec)
+                                        )
+                                        if ok_e:
+                                            st.success(msg_e)
+                                            st.rerun()
+                                        else:
+                                            st.error(msg_e)
+                                else:
+                                    st.warning("No active official subjects exist for that class combination.")
+
+if demo_admin_mode:
+    st.stop()
 
 # =========================================================================
 # TAB 2: OFFICIAL SUBJECT CATALOGUE (ADD / EDIT / ACTIVATE / SAFE DELETE)

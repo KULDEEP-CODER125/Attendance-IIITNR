@@ -29,6 +29,7 @@ import services.face_service as face_service
 import services.network_service as network_service
 import services.qr_service as qr_service
 import services.supabase_auth_service as supabase_auth_service
+import services.supabase_subject_catalogue as supabase_subject_catalogue
 
 _DEFAULT_DB_PATH = os.path.join(os.path.dirname(__file__), "attendance.db")
 DB_PATH = _DEFAULT_DB_PATH
@@ -832,6 +833,26 @@ def get_supabase_client():
     return supabase_auth_service.create_supabase_client()
 
 
+def _get_authenticated_subject_client():
+    """Return the current user's authenticated client; never use anon access for writes."""
+    if not is_supabase_active():
+        raise supabase_subject_catalogue.SubjectCatalogueError("Supabase subject storage is not enabled.")
+    try:
+        state = st.session_state
+        client = supabase_auth_service.restore_supabase_session(
+            state, is_default_db=(DB_PATH == _DEFAULT_DB_PATH)
+        )
+    except Exception as exc:
+        raise supabase_subject_catalogue.SubjectCatalogueError(
+            "An authenticated Supabase session is required for subject operations."
+        ) from exc
+    if client is None or not state.get("supa_access_token"):
+        raise supabase_subject_catalogue.SubjectCatalogueError(
+            "An authenticated Supabase session is required for subject operations."
+        )
+    return client
+
+
 def restore_supabase_session(session_state=None):
     """Restores or refreshes an authenticated Supabase client on Streamlit reruns."""
     target = session_state
@@ -1324,6 +1345,12 @@ def get_subjects_for_class(
     """Dynamically fetches official subjects from database matching (Year, Branch, Semester)."""
     br_clean = normalize_branch(branch)
     sem_clean = str(semester).strip()
+    if is_supabase_active():
+        return supabase_subject_catalogue.list_for_class(
+            _get_authenticated_subject_client(), academic_year, br_clean, sem_clean,
+            active_only=active_only, include_minor_courses=include_minor_courses,
+            curriculum_version=curriculum_version,
+        )
     conn = get_db_connection()
     cur = conn.cursor()
     sql = """
@@ -1389,6 +1416,14 @@ def get_all_subjects_catalog(
     include_minor_courses: bool = True,
 ) -> List[Dict[str, Any]]:
     """Returns official subjects catalog with optional search & curriculum filters."""
+    if is_supabase_active():
+        clean_branch = normalize_branch(branch) if branch and branch != "All" else branch
+        return supabase_subject_catalogue.list_catalog(
+            _get_authenticated_subject_client(), search_query=search_query, branch=clean_branch,
+            academic_year=academic_year, semester=semester, active_only=active_only,
+            subject_category=subject_category,
+            curriculum_version=curriculum_version, include_minor_courses=include_minor_courses,
+        )
     conn = get_db_connection()
     cur = conn.cursor()
     sql = """
@@ -1468,6 +1503,21 @@ def admin_add_subject(
         return False, None, "Unauthorized: Only administrators can add subjects."
     if not subject_name.strip():
         return False, None, "Subject name is required."
+    if is_supabase_active():
+        try:
+            sid = supabase_subject_catalogue.add_subject(
+                _get_authenticated_subject_client(), subject_code=subject_code,
+                subject_name=subject_name, academic_year=academic_year,
+                branch=normalize_branch(branch), semester=str(semester).strip(), room=room,
+                location=location, subject_type=subject_type if subject_type in SUBJECT_TYPES else "Theory",
+                is_active=is_active, credits=credits,
+                subject_category=subject_category if subject_category in SUBJECT_CATEGORIES else "Compulsory",
+                is_compulsory=is_compulsory, minor_stream=minor_stream,
+                curriculum_version=(curriculum_version or curriculum_data.CURRICULUM_VERSION).strip(),
+            )
+            return True, sid, f"Official subject '{(subject_code or '').strip().upper() or 'TBD'} — {subject_name.strip()}' added to {academic_year} {normalize_branch(branch)} Sem {semester}."
+        except Exception as exc:
+            return False, None, str(exc)
     if subject_type not in SUBJECT_TYPES:
         subject_type = "Theory"
     cat_clean = subject_category if subject_category in SUBJECT_CATEGORIES else ("Minor" if minor_stream else ("Compulsory" if is_compulsory else "Elective"))
@@ -1552,6 +1602,24 @@ def admin_update_subject(
         return False, "Unauthorized: Only administrators can edit subjects."
     if not subject_name.strip():
         return False, "Subject name is required."
+    if is_supabase_active():
+        try:
+            client = _get_authenticated_subject_client()
+            current = next((s for s in supabase_subject_catalogue.list_catalog(client)
+                            if str(s.get("id")) == str(subject_id)), None)
+            if current is None:
+                return False, "Subject not found or not visible to this account."
+            supabase_subject_catalogue.update_subject(
+                client, subject_id, subject_code=subject_code, subject_name=subject_name,
+                academic_year=academic_year, branch=normalize_branch(branch), semester=str(semester).strip(),
+                subject_type=subject_type if subject_type in SUBJECT_TYPES else "Theory",
+                location=location, is_active=is_active, credits=credits,
+                subject_category=subject_category if subject_category in SUBJECT_CATEGORIES else current.get("subject_category", "Compulsory"),
+                is_compulsory=is_compulsory if is_compulsory is not None else current.get("is_compulsory", True),
+            )
+            return True, "Official subject updated."
+        except Exception as exc:
+            return False, str(exc)
     code_val = (subject_code or "").strip().upper() or None
     if code_val is None and not allow_blank_code:
         return False, "Subject code and name are required."
@@ -1599,6 +1667,12 @@ def admin_update_subject(
 def admin_toggle_subject_active(actor_role: str, subject_id: str, is_active: bool) -> Tuple[bool, str]:
     if actor_role != "admin":
         return False, "Unauthorized: Only administrators can activate/deactivate subjects."
+    if is_supabase_active():
+        try:
+            supabase_subject_catalogue.set_active(_get_authenticated_subject_client(), subject_id, is_active)
+            return True, f"Subject {'activated' if is_active else 'deactivated'} successfully."
+        except Exception as exc:
+            return False, str(exc)
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("UPDATE subjects SET is_active = ? WHERE id = ?", (1 if is_active else 0, subject_id))
@@ -1613,6 +1687,19 @@ def admin_toggle_subject_active(actor_role: str, subject_id: str, is_active: boo
 def admin_delete_subject(actor_role: str, subject_id: str) -> Tuple[bool, str]:
     if actor_role != "admin":
         return False, "Unauthorized: Only administrators can delete subjects."
+    if is_supabase_active():
+        try:
+            client = _get_authenticated_subject_client()
+            for table in ("attendance_records", "attendance_sessions", "faculty_subjects", "student_subjects", "subject_requests"):
+                refs = supabase_subject_catalogue._run(client.table(table).select("id").eq("subject_id", subject_id).limit(1))
+                if refs:
+                    return False, "Cannot delete a subject with existing assignments, enrollments, sessions, or records. Deactivate it instead to preserve historical integrity."
+            deleted = supabase_subject_catalogue._run(client.table("subjects").delete().eq("id", subject_id).select("id"))
+            if not deleted:
+                return False, "Subject not found or not visible to this account."
+            return True, "Subject deleted successfully."
+        except Exception as exc:
+            return False, str(exc)
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("SELECT COUNT(*) FROM attendance_records WHERE subject_id = ?", (subject_id,))
@@ -1772,17 +1859,17 @@ def register_student(
         student_id = sb_profile["id"]
         auth_user_id = sb_profile["auth_user_id"]
         _upsert_local_student_cache(sb_profile)
-        sync_res = sync_student_curriculum_subjects(student_id)
+        # Supabase registration already synchronizes the compulsory curriculum
+        # inside complete_student_registration (or its authenticated fallback).
+        # Do not issue a second authenticated-only RPC before the signup session
+        # has been restored, and do not derive the remote count from SQLite.
         if selected_subject_ids:
             add_student_subjects_incremental(student_id, selected_subject_ids)
 
         return True, {
             **sb_profile,
             "academic_class_id": sb_profile.get("academic_class_id") or class_id,
-            "synced_subjects_count": max(
-                int(sb_profile.get("synced_subjects_count") or 0),
-                int(sync_res.get("total_compulsory_enrolled") or 0),
-            ),
+            "synced_subjects_count": int(sb_profile.get("synced_subjects_count") or 0),
             "face_enrolled": False,
         }, sb_msg
 
@@ -1861,6 +1948,83 @@ def sync_student_curriculum_subjects(student_id: str) -> Dict[str, Any]:
     """
     if not student_id:
         return {"synced_added": 0, "total_compulsory_enrolled": 0, "has_curriculum": False}
+
+    if is_supabase_active():
+        client = _get_authenticated_subject_client()
+        profile_response = client.table("students").select(
+            "id,branch,department,academic_year,semester,section,curriculum_version,selected_minor_stream"
+        ).eq("id", student_id).execute()
+        profiles = getattr(profile_response, "data", None) or []
+        if not profiles:
+            raise RuntimeError("Student profile is not visible in the authenticated Supabase session.")
+        profile = profiles[0]
+        sem = str(profile.get("semester") or "").strip()
+        if sem not in SEMESTER_TO_YEAR:
+            return {"synced_added": 0, "total_compulsory_enrolled": 0, "has_curriculum": False}
+        yr = profile.get("academic_year")
+        if yr not in ACADEMIC_YEARS or sem not in YEAR_TO_SEMESTERS[yr]:
+            yr = SEMESTER_TO_YEAR[sem]
+        br = normalize_branch(profile.get("branch") or profile.get("department") or "CSE")
+        cur_ver = profile.get("curriculum_version") or curriculum_data.CURRICULUM_VERSION
+
+        enrollment_response = client.table("student_enrollments").select(
+            "academic_class_id,section"
+        ).eq("student_id", student_id).execute()
+        enrollments = getattr(enrollment_response, "data", None) or []
+        class_id = next((str(row.get("academic_class_id")) for row in enrollments
+                         if row.get("academic_class_id")), None)
+        if not class_id:
+            raise RuntimeError("Student academic class enrollment is missing in Supabase.")
+
+        sync_response = client.rpc("sync_student_curriculum_subjects", {
+            "p_student_id": student_id,
+        }).execute()
+        sync_data = getattr(sync_response, "data", 0)
+        if isinstance(sync_data, list) and sync_data:
+            sync_data = sync_data[0]
+        if isinstance(sync_data, dict):
+            sync_data = sync_data.get("sync_student_curriculum_subjects", 0)
+        synced_added = int(sync_data or 0)
+
+        remote_subjects = supabase_subject_catalogue.list_for_class(
+            client, yr, br, sem, active_only=True, include_minor_courses=True,
+            curriculum_version=cur_ver,
+        )
+        compulsory_ids = {
+            str(row["id"]) for row in remote_subjects
+            if row.get("is_compulsory", True) and not row.get("minor_stream")
+        }
+        selected_minor = (profile.get("selected_minor_stream") or "").strip()
+        if selected_minor:
+            minor_ids = [
+                str(row["id"]) for row in remote_subjects
+                if str(row.get("minor_stream") or "").strip() == selected_minor
+            ]
+            if minor_ids:
+                client.table("student_subjects").upsert(
+                    [{"student_id": student_id, "subject_id": sid,
+                      "academic_class_id": class_id, "approval_status": "APPROVED"}
+                     for sid in minor_ids],
+                    on_conflict="student_id,subject_id,academic_class_id",
+                    ignore_duplicates=True,
+                ).execute()
+
+        enrolled_response = client.table("student_subjects").select(
+            "subject_id,approval_status"
+        ).eq("student_id", student_id).eq("academic_class_id", class_id).execute()
+        enrolled_rows = getattr(enrolled_response, "data", None) or []
+        total_enrolled = sum(
+            1 for row in enrolled_rows if str(row.get("approval_status", "")).upper() == "APPROVED"
+        )
+        return {
+            "synced_added": synced_added,
+            "total_compulsory_enrolled": total_enrolled,
+            "has_curriculum": bool(compulsory_ids),
+            "class_id": class_id,
+            "branch": br,
+            "academic_year": yr,
+            "semester": sem,
+        }
 
     conn = get_db_connection()
     cur = conn.cursor()
@@ -2038,6 +2202,11 @@ def save_student_electives_and_minor(
     minor_stream: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """Saves optional/elective subjects + minor stream while preserving all compulsory curriculum subjects."""
+    if is_supabase_active():
+        return False, (
+            "Optional subject replacement is unavailable in Supabase mode because the required atomic "
+            "replacement RPC is not installed. No subjects were changed."
+        )
     if minor_stream is not None:
         ok_m, m_msg = set_student_minor_stream(student_id, minor_stream)
         if not ok_m:
@@ -2086,6 +2255,11 @@ def update_student_academic_class(
     Updates student's Branch / Academic Year / Semester / Section, re-syncs official
     compulsory curriculum subjects for the new class, and preserves all prior attendance history.
     """
+    if is_supabase_active():
+        return False, (
+            "Academic class changes are unavailable in Supabase mode because no existing transaction "
+            "can update the student profile and enrollment together. No remote or SQLite data was changed."
+        )
     sem_clean = str(semester).strip()
     if sem_clean not in SEMESTER_TO_YEAR:
         return False, "Invalid semester (1-8)."
@@ -2211,6 +2385,117 @@ def get_student_enrolled_subjects_with_stats(student_id: str) -> List[Dict[str, 
     from `student_subjects`, with real held-session counts and attendance percentages.
     Never returns 100% when classes_held == 0 (`percentage` is None -> 'No attendance records yet').
     """
+    if is_supabase_active():
+        client = _get_authenticated_subject_client()
+        profile_response = client.table("students").select(
+            "id,branch,department,academic_year,semester,section,curriculum_version,selected_minor_stream"
+        ).eq("id", student_id).execute()
+        profiles = getattr(profile_response, "data", None) or []
+        if not profiles:
+            raise RuntimeError("Student profile is not visible in the authenticated Supabase session.")
+        profile = profiles[0]
+        sem = str(profile.get("semester") or "").strip()
+        year = profile.get("academic_year")
+        branch = normalize_branch(profile.get("branch") or profile.get("department") or "CSE")
+        if sem not in SEMESTER_TO_YEAR:
+            return []
+        if year not in ACADEMIC_YEARS or sem not in YEAR_TO_SEMESTERS[year]:
+            year = SEMESTER_TO_YEAR[sem]
+
+        enrollment_response = client.table("student_enrollments").select(
+            "academic_class_id,section"
+        ).eq("student_id", student_id).execute()
+        enrollments = getattr(enrollment_response, "data", None) or []
+        class_response = client.table("academic_classes").select(
+            "id,academic_year,branch,semester"
+        ).execute()
+        classes = {str(row.get("id")): row for row in (getattr(class_response, "data", None) or [])}
+        current_enrollment = None
+        for row in enrollments:
+            class_row = classes.get(str(row.get("academic_class_id")))
+            if (class_row and class_row.get("academic_year") == year
+                    and normalize_branch(class_row.get("branch")) == branch
+                    and str(class_row.get("semester")) == sem):
+                current_enrollment = row
+                break
+        if current_enrollment is None:
+            raise RuntimeError("Student's current academic class enrollment is not visible in Supabase.")
+        class_id = str(current_enrollment["academic_class_id"])
+        class_row = classes[class_id]
+
+        enrollment_response = client.table("student_subjects").select(
+            "id,subject_id,academic_class_id,approval_status"
+        ).eq("student_id", student_id).eq("academic_class_id", class_id).eq(
+            "approval_status", "APPROVED"
+        ).execute()
+        enrolled_rows = getattr(enrollment_response, "data", None) or []
+        if not enrolled_rows:
+            return []
+
+        catalogue = supabase_subject_catalogue.list_for_class(
+            client, year, branch, sem, active_only=True, include_minor_courses=True,
+        )
+        subjects_by_id = {str(row.get("id")): dict(row) for row in catalogue}
+        # Student RLS exposes only active catalogue rows. Keep an enrolled inactive
+        # subject's history visible with its ID as the label when its metadata is hidden.
+        for enrollment in enrolled_rows:
+            sid = str(enrollment.get("subject_id") or "")
+            if sid and sid not in subjects_by_id:
+                subjects_by_id[sid] = {
+                    "id": sid, "subject_code": None, "subject_name": sid,
+                    "subject_type": "Theory", "subject_category": "Compulsory",
+                    "is_compulsory": True, "is_active": False,
+                    "needs_admin_verification": False, "minor_stream": None,
+                    "credits": None, "curriculum_version": profile.get("curriculum_version")
+                    or curriculum_data.CURRICULUM_VERSION,
+                    "location": "", "academic_class_id": class_id,
+                    "academic_year": class_row.get("academic_year"),
+                    "branch": class_row.get("branch"), "semester": class_row.get("semester"),
+                }
+
+        totals_response = client.rpc("get_my_subject_attendance_totals", {
+            "p_student_id": student_id,
+        }).execute()
+        totals_data = getattr(totals_response, "data", None)
+        if totals_data is None:
+            raise RuntimeError("Supabase attendance totals RPC returned no result; apply Migration 009.")
+        if isinstance(totals_data, dict):
+            totals_data = [totals_data]
+        totals_by_subject = {}
+        for total in totals_data:
+            if not isinstance(total, dict) or not {"subject_id", "total_held", "attended"}.issubset(total):
+                raise RuntimeError("Supabase attendance totals RPC returned an incompatible result; check Migration 009.")
+            totals_by_subject[str(total["subject_id"])] = total
+
+        selected_ids = {str(row.get("subject_id")) for row in enrolled_rows}
+        raw_subjects = [subjects_by_id[sid] for sid in selected_ids if sid in subjects_by_id]
+        selected_minor = (profile.get("selected_minor_stream") or "").strip()
+        has_specific_minor = any(bool(row.get("minor_stream")) for row in raw_subjects) if selected_minor else False
+        subjects = []
+        for subject in raw_subjects:
+            if (has_specific_minor and str(subject.get("subject_name") or "").lower().startswith(
+                    "multidisciplinary minor -") and not subject.get("minor_stream")):
+                continue
+            subject["academic_class_id"] = class_id
+            subject["is_compulsory"] = bool(subject.get("is_compulsory", True))
+            subject["needs_admin_verification"] = bool(subject.get("needs_admin_verification", False))
+            total = totals_by_subject.get(str(subject.get("id")), {})
+            held = int(total.get("total_held") or 0)
+            attended = int(total.get("attended") or 0)
+            pct = round(attended / held * 100.0, 1) if held else None
+            subject.update({
+                "total_held": held, "attended": attended, "percentage": pct,
+                "attendance_status": "No Records" if pct is None else ("Safe" if pct >= 75.0 else "Warning"),
+            })
+            match = next((row for row in enrolled_rows
+                          if str(row.get("subject_id")) == str(subject.get("id"))), None)
+            subject["enrollment_id"] = match.get("id") if match else None
+            subject["approval_status"] = match.get("approval_status") if match else "APPROVED"
+            subjects.append(subject)
+        return sorted(subjects, key=lambda row: (
+            not row.get("is_compulsory", True), str(row.get("subject_name") or "").lower()
+        ))
+
     prof = get_student_profile(student_id)
     stu_sec = str(prof.get("section") or "A").upper()
     cur_class_id = prof.get("academic_class_id")
@@ -2335,6 +2620,57 @@ def submit_subject_request(
     code_clean = (suggested_subject_code or "").strip().upper() or None
     sec_clean = normalize_section(section)
 
+    if is_supabase_active():
+        try:
+            client = _get_authenticated_subject_client()
+            existing_requests = client.table("subject_requests").select(
+                "id,suggested_subject_name"
+            ).eq("student_id", student_id).eq("branch", br_clean).eq(
+                "academic_year", academic_year
+            ).eq("semester", sem_clean).eq("status", "PENDING").execute()
+            pending_rows = getattr(existing_requests, "data", None) or []
+            if any(str(row.get("suggested_subject_name") or "").strip().lower() == name_clean.lower()
+                   for row in pending_rows):
+                return False, None, "You already have a PENDING request for this subject in your class."
+
+            class_subjects = supabase_subject_catalogue.list_for_class(
+                client, academic_year, br_clean, sem_clean,
+                active_only=True, include_minor_courses=True,
+            )
+            existing_subject = next((row for row in class_subjects
+                                     if str(row.get("subject_name") or row.get("name") or "").strip().lower()
+                                     == name_clean.lower()), None)
+            if existing_subject:
+                code = existing_subject.get("subject_code") or existing_subject.get("code") or "TBD"
+                title = existing_subject.get("subject_name") or existing_subject.get("name") or name_clean
+                return False, None, (
+                    f"'{code} — {title}' is already available in the official catalogue for this class. "
+                    "You can select it directly!"
+                )
+
+            result = client.table("subject_requests").insert({
+                "student_id": student_id,
+                "suggested_subject_name": name_clean,
+                "suggested_subject_code": code_clean,
+                "branch": br_clean,
+                "academic_year": academic_year,
+                "semester": sem_clean,
+                "section": sec_clean,
+                "subject_type": stype_clean,
+                "additional_information": (additional_information or "").strip(),
+                "status": "PENDING",
+            }).select("id").execute()
+            inserted = getattr(result, "data", None) or []
+            if isinstance(inserted, dict):
+                inserted = [inserted]
+            if not inserted or not inserted[0].get("id"):
+                return False, None, "Supabase did not confirm that the subject request was saved."
+            return True, str(inserted[0]["id"]), "Your subject suggestion has been submitted for Admin verification."
+        except Exception as exc:
+            if "23505" in str(getattr(exc, "code", "")) or "23505" in str(exc):
+                return False, None, "You already have a PENDING request for this subject in your class."
+            return False, None, f"Could not submit subject request to Supabase: {exc}"
+
     conn = get_db_connection()
     cur = conn.cursor()
 
@@ -2385,6 +2721,23 @@ def submit_subject_request(
 
 
 def get_student_subject_requests(student_id: str) -> List[Dict[str, Any]]:
+    if is_supabase_active():
+        client = _get_authenticated_subject_client()
+        response = client.table("subject_requests").select(
+            "*,approved_subject:subjects(subject_code,subject_name,code,name)"
+        ).eq("student_id", student_id).order("created_at", desc=True).execute()
+        rows = getattr(response, "data", None) or []
+        normalized = []
+        for item in rows:
+            row = dict(item)
+            approved = row.get("approved_subject") or {}
+            if isinstance(approved, list):
+                approved = approved[0] if approved else {}
+            row["approved_subject_code"] = approved.get("subject_code") or approved.get("code")
+            row["approved_subject_name"] = approved.get("subject_name") or approved.get("name")
+            normalized.append(row)
+        return normalized
+
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("""
@@ -2676,6 +3029,51 @@ def validate_teaching_assignment(assignment: Dict[str, Any]) -> Tuple[bool, Opti
     if not subject_id:
         return False, None, "Please select a Subject for every assignment."
 
+    if is_supabase_active():
+        # The registration picker is backed by Supabase in this mode. Validate
+        # against that same authenticated catalogue and never accept a local
+        # SQLite copy as evidence that a remote subject/class exists.
+        try:
+            client = _get_authenticated_subject_client()
+            class_response = (
+                client.table("academic_classes").select("id")
+                .eq("academic_year", yr).eq("branch", br).eq("semester", sem)
+                .execute()
+            )
+            class_rows = getattr(class_response, "data", None) or []
+            if isinstance(class_rows, dict):
+                class_rows = [class_rows]
+            if len(class_rows) != 1 or not class_rows[0].get("id"):
+                return False, None, f"Academic class '{yr} {br} Sem {sem}' was not found in the Supabase catalog."
+            class_id = str(class_rows[0]["id"])
+
+            remote_subjects = supabase_subject_catalogue.list_for_class(
+                client, yr, br, sem, active_only=True, include_minor_courses=True,
+            )
+        except Exception as exc:
+            return False, None, f"Could not validate the assignment against Supabase: {exc}"
+
+        srow = next((row for row in remote_subjects if str(row.get("id")) == subject_id), None)
+        if not srow:
+            return False, None, f"Selected subject '{subject_id}' is not active in the Supabase catalog for this class."
+        if str(srow.get("academic_class_id") or "") != class_id:
+            return False, None, (
+                f"Invalid subject/class combination: '{srow.get('subject_name') or srow.get('name') or subject_id}' "
+                "does not belong to the selected Supabase academic class."
+            )
+
+        normalized = {
+            "academic_year": yr,
+            "branch": br,
+            "semester": sem,
+            "academic_class_id": class_id,
+            "subject_id": str(srow["id"]),
+            "subject_code": srow.get("subject_code") or srow.get("code"),
+            "subject_name": srow.get("subject_name") or srow.get("name"),
+            "section": sec_norm,
+        }
+        return True, normalized, "Valid teaching assignment."
+
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("""
@@ -2930,6 +3328,13 @@ def authenticate_user(email: str, password: str) -> tuple:
         if ok_sb and sb_user:
             role = sb_user.get("role")
             if role == "student":
+                # Sync uses the authenticated database RPC. Restore the token
+                # from the successful sign-in response before making that call.
+                if sb_user.get("supa_access_token"):
+                    st.session_state["supa_access_token"] = sb_user["supa_access_token"]
+                if sb_user.get("supa_refresh_token"):
+                    st.session_state["supa_refresh_token"] = sb_user["supa_refresh_token"]
+                restore_supabase_session(st.session_state)
                 _upsert_local_student_cache(sb_user)
                 sync_student_curriculum_subjects(sb_user["id"])
                 local_prof = get_student_profile(sb_user["id"])
@@ -3330,6 +3735,13 @@ def get_eligible_students_for_assignment(
     return rows
 
 
+def _supabase_attendance_unavailable_message() -> str:
+    return (
+        "Supabase attendance is unavailable: atomic attendance persistence and a trusted, "
+        "server-verifiable face-proof operation are not configured. No SQLite write was made."
+    )
+
+
 def get_faculty_assignments(faculty_id: str, approved_only: bool = True) -> List[Dict[str, Any]]:
     """
     Returns teaching assignments for a faculty member.
@@ -3381,6 +3793,9 @@ def start_assignment_attendance_session(
       3. Loads exact eligible students (specific section vs NULL all sections of that class)
       4. Generates dynamic 10s QR session bound to academic_class_id & section
     """
+    if is_supabase_active():
+        return False, None, [], _supabase_attendance_unavailable_message()
+
     fprof = get_faculty_profile(faculty_id)
     if fprof.get("approval_status") != "APPROVED":
         return False, None, [], f"Faculty account status is '{fprof.get('approval_status', 'PENDING')}'. Admin approval is required before starting attendance."
@@ -3826,6 +4241,9 @@ def create_faculty_session(
     section: Optional[str] = None,
     faculty_subject_id: Optional[str] = None,
 ) -> Dict[str, Any]:
+    if is_supabase_active():
+        raise RuntimeError(_supabase_attendance_unavailable_message())
+
     conn = get_db_connection()
     cur = conn.cursor()
 
@@ -3902,6 +4320,8 @@ def end_faculty_session(
     actor_role: str = "unauthorized",
 ) -> bool:
     """Ends an active attendance session. Only an admin or the owning faculty member may end a session."""
+    if is_supabase_active():
+        return False
     if not session_id:
         return False
     role_clean = (actor_role or "").strip().lower()
@@ -4105,6 +4525,14 @@ def complete_stage2_qr_verification(
     Stage 2 verification grant to (student_id, session_id, qr_payload, attempt_id)
     so Stage 3 Face + Liveness does not reset if the 10s QR window flips.
     """
+    if is_supabase_active():
+        return {
+            "success": False,
+            "matched_session_id": None,
+            "grant": None,
+            "message": _supabase_attendance_unavailable_message(),
+        }
+
     if not student_id or not session_id:
         return {"success": False, "matched_session_id": None, "grant": None, "message": "Missing student or session identity."}
 
@@ -4158,6 +4586,14 @@ def verify_and_mark_face_attendance(
     now_ts: Optional[int] = None,
     stage2_grant: Optional[str] = None,
 ) -> Dict[str, Any]:
+    if is_supabase_active():
+        return {
+            "success": False,
+            "error_code": "REMOTE_ATTENDANCE_UNAVAILABLE",
+            "message": _supabase_attendance_unavailable_message(),
+            "face_result": None,
+        }
+
     if not authenticated_student_id or authenticated_student_id != submitted_student_id:
         return {"success": False, "error_code": "IDENTITY_MISMATCH", "message": "Security violation: You cannot submit attendance for another student's ID.", "face_result": None}
 
@@ -4293,6 +4729,9 @@ def verify_and_mark_face_attendance(
 
 
 def mark_student_attendance(student_id: str, student_name: str, session_id: str, verification_method: str, confidence: float = 98.0, capture_photo_path: str = None) -> Tuple[bool, str]:
+    if is_supabase_active():
+        return False, _supabase_attendance_unavailable_message()
+
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("SELECT id FROM attendance_records WHERE student_id = ? AND session_id = ? AND upper(attendance_status) = 'PRESENT'", (student_id, session_id))
@@ -4331,6 +4770,9 @@ def mark_student_attendance(student_id: str, student_name: str, session_id: str,
 # ---------------- SAFE ALTERNATIVE VERIFICATION QUEUE ----------------
 
 def submit_manual_verification_request(student_id: str, student_name: str, session_id: str, reason: str) -> Tuple[bool, str]:
+    if is_supabase_active():
+        return False, _supabase_attendance_unavailable_message()
+
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("SELECT id FROM manual_verification_requests WHERE student_id = ? AND session_id = ? AND status = 'pending'", (student_id, session_id))
@@ -4347,6 +4789,9 @@ def submit_manual_verification_request(student_id: str, student_name: str, sessi
 
 
 def get_manual_verification_requests(session_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    if is_supabase_active():
+        return []
+
     conn = get_db_connection()
     cur = conn.cursor()
     if session_id:
@@ -4364,6 +4809,9 @@ def resolve_manual_verification_request(
     faculty_name: str,
     actor_faculty_id: Optional[str] = None,
 ) -> bool:
+    if is_supabase_active():
+        return False
+
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("SELECT * FROM manual_verification_requests WHERE id = ?", (request_id,))
@@ -4401,6 +4849,40 @@ def resolve_manual_verification_request(
 # ---------------- ATTENDANCE HISTORY, ROSTERS & REPORTS ----------------
 
 def get_student_attendance(student_id: str) -> List[Dict[str, Any]]:
+    if is_supabase_active():
+        client = _get_authenticated_subject_client()
+        response = client.table("attendance_records").select(
+            "id,student_id,session_id,subject_id,faculty_id,attendance_status,verification_status,"
+            "verification_method,confidence_score,liveness_score,network_ip,timestamp"
+        ).eq("student_id", student_id).order("timestamp", desc=True).execute()
+        remote_rows = getattr(response, "data", None) or []
+
+        profile_response = client.table("students").select("id,full_name").eq("id", student_id).execute()
+        profiles = getattr(profile_response, "data", None) or []
+        student_name = (profiles[0].get("full_name") if profiles else None) or "Student"
+        subject_names: Dict[str, str] = {}
+        for row in remote_rows:
+            sid = str(row.get("subject_id") or "")
+            if sid and sid not in subject_names:
+                subject_response = client.table("subjects").select(
+                    "id,subject_code,subject_name,code,name"
+                ).eq("id", sid).execute()
+                subjects = getattr(subject_response, "data", None) or []
+                if subjects:
+                    subject_names[sid] = str(
+                        subjects[0].get("subject_name") or subjects[0].get("name") or sid
+                    )
+
+        normalized = []
+        for item in remote_rows:
+            row = dict(item)
+            row["student_name"] = student_name
+            row["subject_name"] = subject_names.get(str(row.get("subject_id") or ""), row.get("subject_id"))
+            row["status"] = str(row.get("attendance_status") or "").lower()
+            row["marked_at"] = row.get("timestamp")
+            normalized.append(row)
+        return normalized
+
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("""
@@ -4481,6 +4963,9 @@ def manual_mark_student(
     actor_faculty_id: Optional[str] = None,
 ) -> bool:
     """Manually marks/overrides an ELIGIBLE student's status for a faculty member's own session."""
+    if is_supabase_active():
+        return False
+
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute("SELECT subject_id, subject_name, faculty_id, academic_class_id, section FROM sessions WHERE id = ?", (session_id,))

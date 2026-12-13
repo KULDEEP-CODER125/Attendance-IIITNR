@@ -347,6 +347,57 @@ class IIITNRCurriculumAndAttendanceTests(unittest.TestCase):
         self.assertIsNone(crypto_after["percentage"])
         self.assertEqual(crypto_after["attendance_status"], "No Records")
 
+    def test_06_subject_visibility_filters_and_curriculum_sync_are_idempotent(self):
+        ok, stu, msg = self._register_stu("CSE", "3rd Year", "5")
+        self.assertTrue(ok, msg)
+
+        # Registration performs the first sync. Re-running it must not duplicate links.
+        before = backend.get_student_enrolled_subjects_with_stats(stu["id"])
+        sync_again = backend.sync_student_curriculum_subjects(stu["id"])
+        after = backend.get_student_enrolled_subjects_with_stats(stu["id"])
+        self.assertEqual(sync_again["synced_added"], 0)
+        self.assertEqual(len(after), len(before))
+        self.assertEqual(len({row["id"] for row in after}), len(after))
+
+        # Active subject retrieval must stay scoped to the student's exact class.
+        active_cse_sem5 = backend.get_subjects_for_class(
+            "3rd Year", "CSE", "5", active_only=True,
+            include_minor_courses=False,
+            curriculum_version="IIITNR-BTech-v1",
+        )
+        self.assertTrue(active_cse_sem5)
+        self.assertTrue(all(
+            row["academic_year"] == "3rd Year"
+            and row["branch"] == "CSE"
+            and str(row["semester"]) == "5"
+            and row["is_active"]
+            and not row.get("minor_stream")
+            for row in active_cse_sem5
+        ))
+
+        # Inactive subjects remain available to Admin catalogue queries but are
+        # hidden from student matching and active catalogue reads.
+        hidden_name = f"Inactive test elective {uuid.uuid4().hex[:8]}"
+        ok_add, hidden_id, add_msg = backend.admin_add_subject(
+            actor_role="admin",
+            subject_code="",
+            subject_name=hidden_name,
+            academic_year="3rd Year",
+            branch="CSE",
+            semester="5",
+            is_active=False,
+            subject_category="Elective",
+            is_compulsory=False,
+            allow_blank_code=True,
+        )
+        self.assertTrue(ok_add, add_msg)
+        visible = backend.get_subjects_for_class("3rd Year", "CSE", "5", active_only=True)
+        admin_view = backend.get_subjects_for_class("3rd Year", "CSE", "5", active_only=False)
+        student_matches = backend.get_student_matching_official_subjects(stu["id"])
+        self.assertNotIn(hidden_id, {row["id"] for row in visible})
+        self.assertIn(hidden_id, {row["id"] for row in admin_view})
+        self.assertNotIn(hidden_id, {row["id"] for row in student_matches})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

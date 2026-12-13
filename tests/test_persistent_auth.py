@@ -43,6 +43,9 @@ class MockSupabaseStore:
             "user_roles": [],
             "student_enrollments": [],
             "student_subjects": [],
+            "subjects": [],
+            "attendance_sessions": [],
+            "attendance_records": [],
             "face_profiles": [],
             "academic_classes": [
                 {"id": str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{yr}|{br}|{sem}")), "academic_year": yr, "branch": br, "semester": sem}
@@ -56,6 +59,8 @@ class MockSupabaseStore:
         self.signout_calls = 0
         self.fail_mode = None  # None | "connect_error" | "db_write_error"
         self.demo_admin_key = ""
+        self.curriculum_subject_id = None
+        self.curriculum_class_id = None
 
     def make_client(self):
         return _MockSupabaseClient(self)
@@ -101,6 +106,10 @@ class _MockTableQuery:
         self._filters.append(("ilike", col, val))
         return self
 
+    def order(self, col, desc=False):
+        self._order = (col, desc)
+        return self
+
     def limit(self, n):
         self._limit = n
         return self
@@ -121,6 +130,9 @@ class _MockTableQuery:
         rows = self.store.tables.setdefault(self.table_name, [])
         if self._op == "select":
             matched = [dict(r) for r in rows if self._matches(r)]
+            if hasattr(self, "_order"):
+                col, desc = self._order
+                matched.sort(key=lambda row: row.get(col) or "", reverse=desc)
             if self._limit is not None:
                 matched = matched[: self._limit]
             return _MockResp(data=matched)
@@ -268,6 +280,35 @@ class _MockRpcBuilder:
                 for row in self.store.tables["user_roles"]
             )
             return _MockResp(data=is_admin)
+        if self.fn_name == "sync_student_curriculum_subjects":
+            student_id = self.params.get("p_student_id")
+            student = next(
+                (row for row in self.store.tables["students"] if row.get("id") == student_id),
+                None,
+            )
+            if not student:
+                raise RuntimeError("Student profile not found.")
+            already_linked = any(
+                row.get("student_id") == student_id
+                and row.get("subject_id") == self.store.curriculum_subject_id
+                for row in self.store.tables["student_subjects"]
+            )
+            if (self.store.curriculum_subject_id and student.get("academic_year") == "3rd Year"
+                    and student.get("branch") == "CSE" and str(student.get("semester")) == "5"
+                    and not already_linked):
+                self.store.tables["student_subjects"].append({
+                    "id": str(uuid.uuid4()), "student_id": student_id,
+                    "subject_id": self.store.curriculum_subject_id,
+                    "academic_class_id": self.store.curriculum_class_id,
+                    "approval_status": "APPROVED",
+                })
+            return _MockResp(data=8)
+        if self.fn_name == "get_my_subject_attendance_totals":
+            student_id = self.params.get("p_student_id")
+            return _MockResp(data=[{
+                "subject_id": row["subject_id"], "total_held": 0, "attended": 0,
+            } for row in self.store.tables["student_subjects"]
+                if row.get("student_id") == student_id and row.get("approval_status") == "APPROVED"])
         if self.fn_name == "complete_student_registration":
             p = self.params
             auth_uid = p["p_auth_user_id"]
@@ -299,6 +340,12 @@ class _MockRpcBuilder:
             self.store.tables["student_enrollments"].append({
                 "id": str(uuid.uuid4()), "student_id": stu_id, "academic_class_id": cls["id"], "section": p["p_section"]
             })
+            if self.store.curriculum_subject_id and cls["id"] == self.store.curriculum_class_id:
+                self.store.tables["student_subjects"].append({
+                    "id": str(uuid.uuid4()), "student_id": stu_id,
+                    "subject_id": self.store.curriculum_subject_id,
+                    "academic_class_id": cls["id"], "approval_status": "APPROVED",
+                })
             return _MockResp(data={"student_id": stu_id, "academic_class_id": cls["id"], "synced_subjects_count": 8})
 
         if self.fn_name == "complete_faculty_registration":
@@ -438,6 +485,29 @@ class PersistentAuthTests(unittest.TestCase):
         backend.DB_PATH = os.path.join(self.tmp_dir.name, "ephemeral_local.db")
         backend.init_database()
         self.store = MockSupabaseStore()
+        local_conn = backend.get_db_connection()
+        local_cloud = local_conn.execute("""
+            SELECT s.*, ac.academic_year AS class_year, ac.branch AS class_branch,
+                   ac.semester AS class_semester
+            FROM subjects s JOIN academic_classes ac ON ac.id = s.academic_class_id
+            WHERE lower(COALESCE(s.subject_name, s.name)) = 'cloud computing'
+              AND ac.academic_year = '3rd Year' AND ac.branch = 'CSE' AND ac.semester = '5'
+            LIMIT 1
+        """).fetchone()
+        local_conn.close()
+        self.assertIsNotNone(local_cloud, "Expected local Cloud Computing curriculum fixture")
+        remote_class = next(
+            row for row in self.store.tables["academic_classes"]
+            if row["academic_year"] == "3rd Year" and row["branch"] == "CSE" and row["semester"] == "5"
+        )
+        remote_subject = dict(local_cloud)
+        remote_subject.update({
+            "academic_class_id": remote_class["id"], "academic_year": "3rd Year",
+            "branch": "CSE", "semester": "5", "is_active": True,
+        })
+        self.store.tables["subjects"].append(remote_subject)
+        self.store.curriculum_subject_id = str(local_cloud["id"])
+        self.store.curriculum_class_id = remote_class["id"]
         supabase_auth_service.set_client_factory(lambda _u, _k: self.store.make_client())
         for key in ("logged_in", "role", "user_id", "supa_access_token", "supa_refresh_token", "supabase"):
             try:
@@ -503,7 +573,7 @@ class PersistentAuthTests(unittest.TestCase):
     def test_supabase_admin_login_restores_jwt_and_loads_remote_directory(self):
         demo_ok, _, demo_msg = backend.authenticate_user("admin@university.edu", "admin123")
         self.assertFalse(demo_ok)
-        self.assertIn("Local demo Admin credentials", demo_msg)
+        self.assertIn("Demo Admin key was not accepted", demo_msg)
 
         admin_email = "remote.admin@iiitnr.edu.in"
         admin_uid = str(uuid.uuid4())
@@ -647,26 +717,59 @@ class PersistentAuthTests(unittest.TestCase):
         self.assertIn("Cloud Computing", [s["subject_name"] for s in subs])
 
     def test_02_faculty_registration_pending_approval_and_restart_persistence(self):
-        subs = backend.get_subjects_for_class("1st Year", "CSE", "2")
+        # Supabase mode now reads the remote catalogue. Provide an explicit
+        # remote fixture rather than relying on the locally seeded SQLite rows.
+        remote_class = next(
+            row for row in self.store.tables["academic_classes"]
+            if row["academic_year"] == "1st Year" and row["branch"] == "CSE" and row["semester"] == "2"
+        )
+        local_conn = backend.get_db_connection()
+        local_subject = local_conn.execute(
+            "SELECT id FROM subjects WHERE name = ? LIMIT 1", ("Operating Systems",)
+        ).fetchone()
+        local_conn.close()
+        self.assertIsNotNone(local_subject)
+        remote_subject = {
+            "id": local_subject["id"], "code": "CS102", "name": "Operating Systems",
+            "subject_code": "CS102", "subject_name": "Operating Systems",
+            "academic_class_id": remote_class["id"], "academic_year": "1st Year",
+            "branch": "CSE", "semester": "2", "subject_type": "Theory",
+            "subject_category": "Compulsory", "is_compulsory": True,
+            "curriculum_version": "IIITNR-BTech-v1", "is_active": True,
+        }
+        self.store.tables.setdefault("subjects", []).append(remote_subject)
+        client = self.store.make_client()
+        old_state = dict(backend.st.session_state)
+        backend.st.session_state.clear()
+        backend.st.session_state.update({
+            "logged_in": True, "supa_access_token": "test-access-token", "supabase": client,
+        })
+        try:
+            subs = backend.get_subjects_for_class("1st Year", "CSE", "2")
+        finally:
+            backend.st.session_state.clear()
+            backend.st.session_state.update(old_state)
         os_sub = next(s for s in subs if s["subject_name"] == "Operating Systems")
 
         # Register faculty (PENDING approval, optional NULL section)
-        ok_f, fac, fmsg = backend.register_faculty_with_assignments(
-            full_name="Dr. Kavita Iyer",
-            email="kavita.iyer@iiitnr.edu.in",
-            employee_id="EMP7788",
-            phone="9876509988",
-            department="CSE",
-            password="Password123",
-            confirm_password="Password123",
-            assignments=[{
-                "academic_year": "1st Year",
-                "branch": "CSE",
-                "semester": "2",
-                "section": None,
-                "subject_id": os_sub["id"],
-            }],
-        )
+        # Assignment validation also reads the authenticated remote catalogue.
+        with patch.object(backend, "_get_authenticated_subject_client", return_value=client):
+            ok_f, fac, fmsg = backend.register_faculty_with_assignments(
+                full_name="Dr. Kavita Iyer",
+                email="kavita.iyer@iiitnr.edu.in",
+                employee_id="EMP7788",
+                phone="9876509988",
+                department="CSE",
+                password="Password123",
+                confirm_password="Password123",
+                assignments=[{
+                    "academic_year": "1st Year",
+                    "branch": "CSE",
+                    "semester": "2",
+                    "section": None,
+                    "subject_id": os_sub["id"],
+                }],
+            )
         self.assertTrue(ok_f, fmsg)
         self.assertEqual(fac["approval_status"], "PENDING")
 
@@ -680,7 +783,7 @@ class PersistentAuthTests(unittest.TestCase):
         # Pending faculty cannot start attendance
         ok_start_pending, _, _, pend_msg = backend.start_assignment_attendance_session(fac_login1["id"], asg_id)
         self.assertFalse(ok_start_pending)
-        self.assertIn("pending", pend_msg.lower())
+        self.assertIn("Supabase attendance is unavailable", pend_msg)
 
         # Admin approves faculty & assignment -> persists in Supabase across another restart
         self._set_supabase_admin_session()
@@ -717,9 +820,10 @@ class PersistentAuthTests(unittest.TestCase):
         approved_list = backend.get_faculty_assignments(fac_login2["id"], approved_only=True)
         self.assertEqual(len(approved_list), 1)
         self.assertIsNone(approved_list[0]["section"])
-        ok_start_app, sess, _, _ = backend.start_assignment_attendance_session(fac_login2["id"], asg_id)
-        self.assertTrue(ok_start_app)
-        self.assertEqual(sess["subject_id"], os_sub["id"])
+        ok_start_app, sess, _, start_msg = backend.start_assignment_attendance_session(fac_login2["id"], asg_id)
+        self.assertFalse(ok_start_app)
+        self.assertIsNone(sess)
+        self.assertIn("atomic attendance persistence", start_msg)
 
         # Rejection also round-trips through the authoritative Supabase profile.
         self._set_supabase_admin_session()
@@ -935,13 +1039,42 @@ class PersistentAuthTests(unittest.TestCase):
         self.assertTrue(ok, msg)
         stu_id = stu["id"]
 
+        backend.st.session_state.clear()
+        backend.st.session_state.update({
+            "logged_in": True, "role": "student", "user_id": stu_id,
+            "supa_access_token": stu["supa_access_token"],
+            "supa_refresh_token": stu["supa_refresh_token"],
+        })
+
+        # Attendance-session helpers in this biometric retention test exercise the
+        # SQLite compatibility path; add its local enrollment fixture explicitly.
+        conn = backend.get_db_connection()
+        class_row = conn.execute(
+            "SELECT academic_class_id FROM student_enrollments WHERE student_id = ? LIMIT 1",
+            (stu_id,),
+        ).fetchone()
+        subject_row = conn.execute(
+            "SELECT id FROM subjects WHERE lower(COALESCE(subject_name, name)) = 'cloud computing' "
+            "AND academic_class_id = ? LIMIT 1", (class_row["academic_class_id"],),
+        ).fetchone() if class_row else None
+        self.assertIsNotNone(subject_row)
+        conn.execute(
+            "INSERT OR IGNORE INTO student_subjects (id, student_id, subject_id, academic_class_id, approval_status, created_at) "
+            "VALUES (?, ?, ?, ?, 'APPROVED', ?)",
+            (f"ss_test_{stu_id}", stu_id, subject_row["id"], class_row["academic_class_id"], "2026-01-01T00:00:00Z"),
+        )
+        conn.commit()
+        conn.close()
+
         # Record a sample attendance entry to verify deletion never deletes attendance history
         subs = backend.get_student_enrolled_subjects_with_stats(stu_id)
         cloud_sub = next(s for s in subs if s["subject_name"] == "Cloud Computing")
-        sess = backend.create_faculty_session(
-            "fac_01", "Dr. Marcus Vance", cloud_sub["id"], "Consent Preservation Check", 15, ["QR"], class_section="Section A", section="A"
-        )
-        self.assertTrue(backend.manual_mark_student(sess["id"], stu_id, stu["full_name"], "present", actor_faculty_id="fac_01"))
+        # These legacy attendance helpers intentionally exercise SQLite mode.
+        with patch.object(backend, "is_supabase_active", return_value=False):
+            sess = backend.create_faculty_session(
+                "fac_01", "Dr. Marcus Vance", cloud_sub["id"], "Consent Preservation Check", 15, ["QR"], class_section="Section A", section="A"
+            )
+            self.assertTrue(backend.manual_mark_student(sess["id"], stu_id, stu["full_name"], "present", actor_faculty_id="fac_01"))
 
         vec_v1 = np.ones(128, dtype=np.float32) / np.sqrt(128.0)
         vec_v2 = -np.ones(128, dtype=np.float32) / np.sqrt(128.0)
@@ -1020,8 +1153,12 @@ class PersistentAuthTests(unittest.TestCase):
             prof_after = backend.get_student_profile(stu_id)
             self.assertTrue(prof_after["found"])
             self.assertEqual(prof_after["roll_number"], "2026CS960")
-            att_hist = backend.get_student_attendance(stu_id)
-            self.assertEqual(len(att_hist), 1)
+            conn = backend.get_db_connection()
+            preserved_rows = conn.execute(
+                "SELECT COUNT(*) FROM attendance_records WHERE student_id = ?", (stu_id,)
+            ).fetchone()[0]
+            conn.close()
+            self.assertEqual(preserved_rows, 1)
 
             # Missing profile returns found=False without fake 100% or fake email
             missing_p = backend.get_student_profile("stu_does_not_exist")
