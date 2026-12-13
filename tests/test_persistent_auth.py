@@ -61,6 +61,7 @@ class MockSupabaseStore:
         self.demo_admin_key = ""
         self.curriculum_subject_id = None
         self.curriculum_class_id = None
+        self.skip_faculty_assignment_inserts = False
 
     def make_client(self):
         return _MockSupabaseClient(self)
@@ -365,7 +366,8 @@ class _MockRpcBuilder:
                 "approval_status": "PENDING",
             })
             self.store.tables["user_roles"].append({"auth_user_id": auth_uid, "role": "faculty"})
-            for a in (p.get("p_assignments") or []):
+            inserted_assignments = 0
+            for a in ([] if self.store.skip_faculty_assignment_inserts else (p.get("p_assignments") or [])):
                 cls = next(
                     c for c in self.store.tables["academic_classes"]
                     if c["academic_year"] == a["academic_year"] and c["branch"] == a["branch"] and c["semester"] == str(a["semester"])
@@ -381,7 +383,8 @@ class _MockRpcBuilder:
                     "section": a.get("section"),
                     "approval_status": "PENDING",
                 })
-            return _MockResp(data={"faculty_id": fac_id, "approval_status": "PENDING", "assignments_count": len(p.get("p_assignments") or [])})
+                inserted_assignments += 1
+            return _MockResp(data={"faculty_id": fac_id, "approval_status": "PENDING", "assignments_count": inserted_assignments})
 
         if self.fn_name == "get_my_auth_profile":
             if not uid:
@@ -716,6 +719,42 @@ class PersistentAuthTests(unittest.TestCase):
         subs = backend.get_student_enrolled_subjects_with_stats(logged_user["id"])
         self.assertIn("Cloud Computing", [s["subject_name"] for s in subs])
 
+    def test_faculty_registration_does_not_report_success_when_rpc_skips_subjects(self):
+        self.store.skip_faculty_assignment_inserts = True
+        class_row = next(
+            row for row in self.store.tables["academic_classes"]
+            if row["academic_year"] == "1st Year" and row["branch"] == "CSE" and row["semester"] == "2"
+        )
+        local_conn = backend.get_db_connection()
+        subject = local_conn.execute(
+            "SELECT id FROM subjects WHERE name = ? LIMIT 1", ("Operating Systems",)
+        ).fetchone()
+        local_conn.close()
+        self.assertIsNotNone(subject)
+        self.store.tables["subjects"].append({
+            "id": subject["id"], "code": "CS102", "name": "Operating Systems",
+            "subject_code": "CS102", "subject_name": "Operating Systems",
+            "academic_class_id": class_row["id"], "academic_year": "1st Year",
+            "branch": "CSE", "semester": "2", "is_active": True,
+        })
+
+        ok, profile, message = supabase_auth_service.register_faculty_supabase(
+            full_name="Faculty Without Assignments",
+            email="faculty.no.assignments@iiitnr.edu.in",
+            employee_id="EMP-NO-ASG",
+            phone="9876501122",
+            department="CSE",
+            password="Password123",
+            assignments=[{
+                "academic_year": "1st Year", "branch": "CSE", "semester": "2",
+                "section": None, "subject_id": subject["id"],
+            }],
+        )
+        self.assertFalse(ok)
+        self.assertIsNone(profile)
+        self.assertIn("did not confirm saving every requested subject assignment", message)
+        self.assertEqual(self.store.tables["faculty_subjects"], [])
+
     def test_02_faculty_registration_pending_approval_and_restart_persistence(self):
         # Supabase mode now reads the remote catalogue. Provide an explicit
         # remote fixture rather than relying on the locally seeded SQLite rows.
@@ -789,20 +828,45 @@ class PersistentAuthTests(unittest.TestCase):
         self._set_supabase_admin_session()
         pending_directory = backend.get_all_faculty_with_assignments("PENDING")
         self.assertTrue(any(f["id"] == fac_login1["id"] for f in pending_directory))
-        self.assertEqual(
-            next(f for f in pending_directory if f["id"] == fac_login1["id"])["approval_status"],
-            "PENDING",
-        )
+        pending_faculty = next(f for f in pending_directory if f["id"] == fac_login1["id"])
+        self.assertEqual(pending_faculty["approval_status"], "PENDING")
+        self.assertEqual(len(pending_faculty["assignments"]), 1)
+        self.assertEqual(pending_faculty["assignments"][0]["subject_id"], os_sub["id"])
+        self.assertEqual(pending_faculty["assignments"][0]["approval_status"], "PENDING")
         self.assertTrue(backend.admin_set_faculty_status("admin", fac_login1["id"], "APPROVED")[0])
         self.assertEqual(
             next(f for f in self.store.tables["faculty"] if f["id"] == fac_login1["id"])["approval_status"],
             "APPROVED",
+        )
+        self.assertEqual(
+            next(a for a in self.store.tables["faculty_subjects"] if a["id"] == asg_id)["approval_status"],
+            "PENDING",
+            "Approving the faculty account must not approve teaching assignments.",
         )
         self.assertTrue(backend.admin_set_assignment_status("admin", asg_id, "APPROVED")[0])
         self.assertEqual(
             next(a for a in self.store.tables["faculty_subjects"] if a["id"] == asg_id)["approval_status"],
             "APPROVED",
         )
+
+        # Supabase is authoritative even if the local cache on this app
+        # instance has not received the Admin's assignment update.
+        faculty_state = backend.st.session_state
+        faculty_state.update({
+            "logged_in": True, "role": "faculty", "user_id": fac_login1["id"],
+            "supa_access_token": fac_login1["supa_access_token"],
+            "supa_refresh_token": fac_login1["supa_refresh_token"],
+            "supabase": self.store.make_client(),
+        })
+        local_conn = backend.get_db_connection()
+        local_conn.execute(
+            "UPDATE faculty_subjects SET approval_status = 'PENDING' WHERE id = ?", (asg_id,)
+        )
+        local_conn.commit()
+        local_conn.close()
+        remote_approved = backend.get_faculty_assignments(fac_login1["id"], approved_only=True)
+        self.assertEqual([a["id"] for a in remote_approved], [asg_id])
+        self.assertEqual(remote_approved[0]["approval_status"], "APPROVED")
 
         self._simulate_app_restart()
         ok_l2, fac_login2, _ = backend.authenticate_user("kavita.iyer@iiitnr.edu.in", "Password123")

@@ -3782,6 +3782,34 @@ def get_faculty_assignments(faculty_id: str, approved_only: bool = True) -> List
     if approved_only and fprof.get("approval_status") != "APPROVED":
         return []
 
+    if is_supabase_active():
+        # The authenticated profile RPC is authoritative in Supabase mode.
+        # SQLite is only a cache and may be stale when Admin reviews
+        # assignments on another Streamlit instance.
+        remote_assignments = fprof.get("assignments") or []
+        rows = []
+        for assignment in remote_assignments:
+            row = dict(assignment)
+            if approved_only and str(row.get("approval_status") or "").upper() != "APPROVED":
+                continue
+            row.setdefault("subject_code", row.get("code"))
+            row.setdefault("subject_name", row.get("name") or "Unknown subject")
+            row.setdefault("section_label", format_section_label(row.get("section")))
+            # Keep the existing roster count display; it does not decide
+            # assignment visibility or approval state.
+            local_class_id = row.get("academic_class_id")
+            if row.get("academic_year") and row.get("branch") and row.get("semester"):
+                ok_class, resolved_class_id, _ = get_or_create_academic_class(
+                    row["academic_year"], row["branch"], str(row["semester"])
+                )
+                if ok_class and resolved_class_id:
+                    local_class_id = resolved_class_id
+            row.setdefault("eligible_student_count", len(get_eligible_students_for_assignment(
+                local_class_id, row.get("section"), row.get("subject_id")
+            )))
+            rows.append(row)
+        return rows
+
     conn = get_db_connection()
     cur = conn.cursor()
     sql = """

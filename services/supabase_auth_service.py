@@ -551,6 +551,7 @@ def register_faculty_supabase(
         attach_session_tokens(client, access_token, refresh_token)
 
     faculty_id: Optional[str] = None
+    rpc_assignment_count: Optional[int] = None
     rpc_assigns = [
         {
             "academic_year": a["academic_year"],
@@ -578,6 +579,15 @@ def register_faculty_supabase(
             rdata = rdata[0]
         if isinstance(rdata, dict) and rdata.get("faculty_id"):
             faculty_id = str(rdata["faculty_id"])
+            try:
+                rpc_assignment_count = int(rdata.get("assignments_count"))
+            except (TypeError, ValueError):
+                rpc_assignment_count = None
+            if rdata.get("already_exists") or rpc_assignment_count != len(rpc_assigns):
+                return False, None, (
+                    "Supabase created or found the faculty profile but did not confirm saving every requested "
+                    "subject assignment. No registration success was reported; verify the Supabase registration RPC."
+                )
     except Exception as exc:
         if is_connection_error(exc):
             return False, None, f"Unable to save faculty profile to Supabase database: {str(exc)}"
