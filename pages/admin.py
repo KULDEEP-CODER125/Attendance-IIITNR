@@ -179,32 +179,31 @@ with tab_approvals:
                     for a in assigns:
                         a_stat = a.get("approval_status", "PENDING")
                         sec_disp = backend.format_section_label(a.get("section"))
-                        c_info, c_act1, c_act2 = st.columns([2.4, 0.8, 0.8])
-                        with c_info:
-                            st.markdown(
-                                f"- **{a.get('subject_code') or 'TBD'} — {a['subject_name']}** | "
-                                f"{a['academic_year']} {a['branch']} Sem {a['semester']} | **{sec_disp}** | Status: `{a_stat}`"
-                            )
-                        with c_act1:
-                            if st.button("Approve", key=f"app_asg_{a['id']}", use_container_width=True, disabled=(a_stat == "APPROVED")):
-                                ok_asg, msg_asg = backend.admin_set_assignment_status(actor_role, a["id"], "APPROVED")
-                                if ok_asg:
-                                    st.success(msg_asg)
-                                    st.rerun()
-                                else:
-                                    st.error(msg_asg)
-                        with c_act2:
-                            if st.button("Reject", key=f"rej_asg_{a['id']}", use_container_width=True, disabled=(a_stat == "REJECTED")):
-                                ok_asg, msg_asg = backend.admin_set_assignment_status(actor_role, a["id"], "REJECTED")
-                                if ok_asg:
-                                    st.warning(msg_asg)
-                                    st.rerun()
-                                else:
-                                    st.error(msg_asg)
-
-                        if demo_admin_mode:
-                            st.caption("Assignment editing requires an Auth-backed Supabase Admin session.")
+                        st.markdown(
+                            f"- **{a.get('subject_code') or 'TBD'} — {a['subject_name']}** | "
+                            f"{a['academic_year']} {a['branch']} Sem {a['semester']} | **{sec_disp}** | Status: `{a_stat}`"
+                        )
+                        if backend.is_supabase_active():
+                            st.caption("Selected subjects are approved at registration. Faculty account approval is separate.")
                         else:
+                            c_act1, c_act2 = st.columns([0.8, 0.8])
+                            with c_act1:
+                                if st.button("Approve", key=f"app_asg_{a['id']}", use_container_width=True, disabled=(a_stat == "APPROVED")):
+                                    ok_asg, msg_asg = backend.admin_set_assignment_status(actor_role, a["id"], "APPROVED")
+                                    if ok_asg:
+                                        st.success(msg_asg)
+                                        st.rerun()
+                                    else:
+                                        st.error(msg_asg)
+                            with c_act2:
+                                if st.button("Reject", key=f"rej_asg_{a['id']}", use_container_width=True, disabled=(a_stat == "REJECTED")):
+                                    ok_asg, msg_asg = backend.admin_set_assignment_status(actor_role, a["id"], "REJECTED")
+                                    if ok_asg:
+                                        st.warning(msg_asg)
+                                        st.rerun()
+                                    else:
+                                        st.error(msg_asg)
+
                             with st.expander(f"✏️ Edit Assignment ({a.get('subject_code') or 'TBD'} — {sec_disp})"):
                                 active_branches = backend.get_active_branch_codes()
                                 e_yr = st.selectbox("Academic Year", backend.ACADEMIC_YEARS, index=backend.ACADEMIC_YEARS.index(a["academic_year"]), key=f"eyr_{a['id']}")

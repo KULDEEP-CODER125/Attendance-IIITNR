@@ -381,10 +381,15 @@ class _MockRpcBuilder:
                     "branch": a["branch"],
                     "semester": str(a["semester"]),
                     "section": a.get("section"),
-                    "approval_status": "PENDING",
+                    "approval_status": "APPROVED",
                 })
                 inserted_assignments += 1
-            return _MockResp(data={"faculty_id": fac_id, "approval_status": "PENDING", "assignments_count": inserted_assignments})
+            return _MockResp(data={
+                "faculty_id": fac_id,
+                "approval_status": "PENDING",
+                "assignments_count": inserted_assignments,
+                "assignments_approval_status": "APPROVED",
+            })
 
         if self.fn_name == "get_my_auth_profile":
             if not uid:
@@ -752,7 +757,7 @@ class PersistentAuthTests(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertIsNone(profile)
-        self.assertIn("did not confirm saving every requested subject assignment", message)
+        self.assertIn("did not confirm that every selected subject was saved as approved", message)
         self.assertEqual(self.store.tables["faculty_subjects"], [])
 
     def test_02_faculty_registration_pending_approval_and_restart_persistence(self):
@@ -811,6 +816,8 @@ class PersistentAuthTests(unittest.TestCase):
             )
         self.assertTrue(ok_f, fmsg)
         self.assertEqual(fac["approval_status"], "PENDING")
+        self.assertEqual(fac["assignments_count"], 1)
+        self.assertEqual(self.store.tables["faculty_subjects"][0]["approval_status"], "APPROVED")
 
         # Restart app -> Faculty logs in while PENDING
         self._simulate_app_restart()
@@ -832,7 +839,7 @@ class PersistentAuthTests(unittest.TestCase):
         self.assertEqual(pending_faculty["approval_status"], "PENDING")
         self.assertEqual(len(pending_faculty["assignments"]), 1)
         self.assertEqual(pending_faculty["assignments"][0]["subject_id"], os_sub["id"])
-        self.assertEqual(pending_faculty["assignments"][0]["approval_status"], "PENDING")
+        self.assertEqual(pending_faculty["assignments"][0]["approval_status"], "APPROVED")
         self.assertTrue(backend.admin_set_faculty_status("admin", fac_login1["id"], "APPROVED")[0])
         self.assertEqual(
             next(f for f in self.store.tables["faculty"] if f["id"] == fac_login1["id"])["approval_status"],
@@ -840,13 +847,8 @@ class PersistentAuthTests(unittest.TestCase):
         )
         self.assertEqual(
             next(a for a in self.store.tables["faculty_subjects"] if a["id"] == asg_id)["approval_status"],
-            "PENDING",
-            "Approving the faculty account must not approve teaching assignments.",
-        )
-        self.assertTrue(backend.admin_set_assignment_status("admin", asg_id, "APPROVED")[0])
-        self.assertEqual(
-            next(a for a in self.store.tables["faculty_subjects"] if a["id"] == asg_id)["approval_status"],
             "APPROVED",
+            "Selected subjects must be approved independently of the faculty account status.",
         )
 
         # Supabase is authoritative even if the local cache on this app

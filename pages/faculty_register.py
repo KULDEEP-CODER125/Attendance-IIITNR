@@ -231,7 +231,13 @@ elif step == 2:
                     )
                     chosen_sub = sub_map[chosen_sub_label]
                 else:
-                    st.warning("No subjects configured for this class.")
+                    if backend.is_supabase_active():
+                        st.warning(
+                            "No active official Supabase subjects are configured for this year, branch, and semester. "
+                            "An administrator must add or activate verified catalogue subjects before they can be selected."
+                        )
+                    else:
+                        st.warning("No subjects configured for this class.")
                     chosen_sub = None
 
             sec_norm = backend.normalize_section(sec_choice)

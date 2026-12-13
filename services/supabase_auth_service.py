@@ -552,6 +552,7 @@ def register_faculty_supabase(
 
     faculty_id: Optional[str] = None
     rpc_assignment_count: Optional[int] = None
+    rpc_assignment_status: Optional[str] = None
     rpc_assigns = [
         {
             "academic_year": a["academic_year"],
@@ -583,10 +584,15 @@ def register_faculty_supabase(
                 rpc_assignment_count = int(rdata.get("assignments_count"))
             except (TypeError, ValueError):
                 rpc_assignment_count = None
-            if rdata.get("already_exists") or rpc_assignment_count != len(rpc_assigns):
+            rpc_assignment_status = str(rdata.get("assignments_approval_status") or "").upper()
+            if (
+                rdata.get("already_exists")
+                or rpc_assignment_count != len(rpc_assigns)
+                or rpc_assignment_status != "APPROVED"
+            ):
                 return False, None, (
-                    "Supabase created or found the faculty profile but did not confirm saving every requested "
-                    "subject assignment. No registration success was reported; verify the Supabase registration RPC."
+                    "Supabase did not confirm that every selected subject was saved as approved. "
+                    "No registration success was reported; apply the faculty subject approval migration and retry."
                 )
     except Exception as exc:
         if is_connection_error(exc):
@@ -595,53 +601,10 @@ def register_faculty_supabase(
             return False, None, f"Failed to persist faculty profile in Supabase database: {str(exc)}"
 
     if not faculty_id:
-        if not access_token:
-            return False, None, (
-                "Your faculty login was created, but database registration RPC is not installed and email verification "
-                "requires applying migration 006/007 in Supabase SQL Editor."
-            )
-        try:
-            gen_fac_id = str(uuid.uuid4())
-            ins = client.table("faculty").insert({
-                "id": gen_fac_id,
-                "auth_user_id": auth_uid,
-                "full_name": full_name.strip(),
-                "employee_id": emp_clean,
-                "email": email_clean,
-                "phone": phone.strip(),
-                "department": department.strip(),
-                "approval_status": "PENDING",
-            }).execute()
-            ins_data = getattr(ins, "data", None) or []
-            faculty_id = str(ins_data[0]["id"]) if ins_data and ins_data[0].get("id") else gen_fac_id
-
-            try:
-                client.table("user_roles").upsert({
-                    "auth_user_id": auth_uid,
-                    "role": "faculty",
-                }).execute()
-            except Exception as role_exc:
-                if is_connection_error(role_exc):
-                    return False, None, f"Database connection failed while assigning faculty role: {str(role_exc)}"
-
-            for a in assignments:
-                cid = _resolve_supabase_class_id(client, a["academic_year"], a["branch"], str(a["semester"])) or a.get("academic_class_id")
-                if not cid or not is_valid_uuid(cid):
-                    return False, None, f"Official academic class ({a['academic_year']} {a['branch']} Sem {a['semester']}) is missing in Supabase."
-                fs_id = str(uuid.uuid4())
-                client.table("faculty_subjects").insert({
-                    "id": fs_id,
-                    "faculty_id": faculty_id,
-                    "subject_id": a["subject_id"],
-                    "academic_class_id": cid,
-                    "section": a.get("section"),
-                    "approval_status": "PENDING",
-                }).execute()
-                saved_assignments.append({**a, "id": fs_id, "faculty_id": faculty_id, "academic_class_id": cid, "approval_status": "PENDING"})
-        except Exception as exc:
-            if is_connection_error(exc):
-                return False, None, f"Database connection failed while saving faculty profile: {str(exc)}"
-            return False, None, f"Failed to persist faculty profile in Supabase database: {str(exc)}"
+        return False, None, (
+            "Your Auth login was created, but the secure faculty registration RPC is unavailable. "
+            "Apply the faculty subject approval migration before completing faculty registration."
+        )
 
     return True, {
         "id": faculty_id,
@@ -656,7 +619,7 @@ def register_faculty_supabase(
         "approval_status": "PENDING",
         "assignments_count": len(assignments),
         "saved_assignments": saved_assignments,
-    }, "Faculty registration submitted! Account and assignments are saved permanently as PENDING administrator approval."
+    }, "Faculty registration submitted! The account is PENDING administrator approval; selected subject assignments are APPROVED."
 
 
 def _fetch_profile_for_authenticated_user(client: Any, auth_uid: str, email_clean: str, user_meta: Dict[str, Any]) -> Tuple[bool, Optional[Dict[str, Any]], str]:

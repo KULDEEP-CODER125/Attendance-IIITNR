@@ -3061,11 +3061,11 @@ def validate_teaching_assignment(assignment: Dict[str, Any]) -> Tuple[bool, Opti
         return False, None, "Please select a Subject for every assignment."
 
     if is_supabase_active():
-        # The registration picker is backed by Supabase in this mode. Validate
-        # against that same authenticated catalogue and never accept a local
-        # SQLite copy as evidence that a remote subject/class exists.
+        # Faculty submit these assignments before their Auth session exists.
+        # Validate through the public, read-only Supabase catalogue policy;
+        # never accept a local SQLite copy as evidence of a remote subject.
         try:
-            client = _get_authenticated_subject_client()
+            client = _get_subject_catalogue_read_client()
             class_response = (
                 client.table("academic_classes").select("id")
                 .eq("academic_year", yr).eq("branch", br).eq("semester", sem)
@@ -3224,7 +3224,7 @@ def register_faculty_with_assignments(
         saved_assigns = sb_fac.get("saved_assignments") or []
         if not saved_assigns:
             saved_assigns = [
-                {**a, "id": f"fs_{uuid.uuid4().hex[:10]}", "faculty_id": sb_fac["id"], "approval_status": "PENDING"}
+                {**a, "id": f"fs_{uuid.uuid4().hex[:10]}", "faculty_id": sb_fac["id"], "approval_status": "APPROVED"}
                 for a in validated_assigns
             ]
         _upsert_local_faculty_cache({**sb_fac, "assignments": saved_assigns})

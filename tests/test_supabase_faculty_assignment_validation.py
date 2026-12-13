@@ -66,7 +66,8 @@ class SupabaseFacultyAssignmentValidationTests(unittest.TestCase):
 
     def _validate_remote(self, client, assignment=None):
         with patch.object(backend, "is_supabase_active", return_value=True), \
-             patch.object(backend, "_get_authenticated_subject_client", return_value=client):
+             patch.object(backend, "_get_authenticated_subject_client", return_value=client), \
+             patch.object(backend, "_get_subject_catalogue_read_client", return_value=client):
             return backend.validate_teaching_assignment(assignment or dict(self.assignment))
 
     def test_accepts_valid_remote_subject_without_sqlite_lookup(self):
