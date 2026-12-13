@@ -96,6 +96,21 @@ class SupabaseFacultyAssignmentValidationTests(unittest.TestCase):
         self.assertIsNone(row)
         self.assertIn("Could not validate the assignment against Supabase", message)
 
+    def test_faculty_registration_catalogue_load_works_before_auth_session(self):
+        # Faculty choose assignments before sign-up, so this page has no Auth
+        # token yet. The existing RLS policy allows anon reads of active rows.
+        anon_client = _Client()
+        with patch.object(backend, "is_supabase_active", return_value=True), \
+             patch.object(backend.st, "session_state", {}), \
+             patch.object(backend, "_get_authenticated_subject_client",
+                          side_effect=AssertionError("auth-required helper must not be called")), \
+             patch.object(backend.supabase_auth_service, "create_supabase_client", return_value=anon_client), \
+             patch.object(backend, "get_db_connection", side_effect=AssertionError("SQLite fallback used")):
+            subjects = backend.get_subjects_for_class(
+                "1st Year", "CSE", "1", include_minor_courses=True
+            )
+        self.assertEqual([subject["id"] for subject in subjects], ["remote-subject"])
+
     def test_sqlite_registration_path_still_accepts_local_subject(self):
         old_path = backend.DB_PATH
         with tempfile.TemporaryDirectory() as tmp:

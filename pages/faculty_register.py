@@ -209,7 +209,16 @@ elif step == 2:
 
             with c5:
                 with st.spinner("Loading subjects..."):
-                    avail_subjects = backend.get_subjects_for_class(yr, br, sem, include_minor_courses=True)
+                    try:
+                        avail_subjects = backend.get_subjects_for_class(
+                            yr, br, sem, include_minor_courses=True
+                        )
+                    except Exception:
+                        avail_subjects = []
+                        st.error(
+                            "Could not load subjects from Supabase. Check your connection and retry; "
+                            "registration cannot continue until the official catalogue is available."
+                        )
                 if avail_subjects:
                     sub_map = {
                         f"{s.get('subject_code') or 'TBD'} — {s['subject_name']}" + (f" [Minor: {s['minor_stream']}]" if s.get("minor_stream") else ""): s

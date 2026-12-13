@@ -97,7 +97,8 @@ class _Client:
 class SupabaseSubjectCatalogueTests(unittest.TestCase):
     def _invoke(self, client, fn, *args, **kwargs):
         with patch.object(backend, "is_supabase_active", return_value=True), \
-             patch.object(backend, "_get_authenticated_subject_client", return_value=client):
+             patch.object(backend, "_get_authenticated_subject_client", return_value=client), \
+             patch.object(backend, "_get_subject_catalogue_read_client", return_value=client):
             return fn(*args, **kwargs)
 
     def test_reads_apply_class_filters_and_rls_hides_inactive_from_students(self):

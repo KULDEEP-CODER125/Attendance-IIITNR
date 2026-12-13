@@ -853,6 +853,37 @@ def _get_authenticated_subject_client():
     return client
 
 
+def _get_subject_catalogue_read_client():
+    """Return a client for subject reads, including public registration reads.
+
+    Faculty registration happens before the applicant has a Supabase Auth
+    session. Migrations 002/003 intentionally allow public reads of academic
+    classes and active subjects, with RLS restricting the catalogue rows.
+    Keep authenticated sessions when present; otherwise use a fresh anon-key
+    client for this read-only catalogue path. Never use this client for writes.
+    """
+    if not is_supabase_active():
+        raise supabase_subject_catalogue.SubjectCatalogueError("Supabase subject storage is not enabled.")
+    try:
+        if st.session_state.get("supa_access_token"):
+            return _get_authenticated_subject_client()
+    except supabase_subject_catalogue.SubjectCatalogueError:
+        raise
+    except Exception as exc:
+        raise supabase_subject_catalogue.SubjectCatalogueError(
+            "Could not access the Supabase subject catalogue. Please retry."
+        ) from exc
+
+    # Registration precedes Auth sign-up. This is a read-only anon-key client;
+    # existing database RLS permits public reads of active official subjects.
+    client = supabase_auth_service.create_supabase_client()
+    if client is None:
+        raise supabase_subject_catalogue.SubjectCatalogueError(
+            "Could not initialize the Supabase subject catalogue. Please retry."
+        )
+    return client
+
+
 def restore_supabase_session(session_state=None):
     """Restores or refreshes an authenticated Supabase client on Streamlit reruns."""
     target = session_state
@@ -1347,7 +1378,7 @@ def get_subjects_for_class(
     sem_clean = str(semester).strip()
     if is_supabase_active():
         return supabase_subject_catalogue.list_for_class(
-            _get_authenticated_subject_client(), academic_year, br_clean, sem_clean,
+            _get_subject_catalogue_read_client(), academic_year, br_clean, sem_clean,
             active_only=active_only, include_minor_courses=include_minor_courses,
             curriculum_version=curriculum_version,
         )
